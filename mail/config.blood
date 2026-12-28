@@ -43,18 +43,22 @@ vip_domains = []
 noise_senders = []
 noise_domains = []
 
-# Example Work account (Google Workspace — uncomment when ready):
+# Work account (Google Workspace OAuth2: Gmail API + Google Calendar)
+# Run `ada mail auth work` after adding WORK_GOOGLE_CLIENT_ID & WORK_GOOGLE_CLIENT_SECRET to ~/.config/ada/.env
 # [accounts.work]
-# name = "Work Email"
-# backend = "imap"
-# enabled = false
-# host = "imap.gmail.com"
-# port = 993
+# name = "Work (Google Workspace)"
+# backend = "gmail_api"
+# enabled = true
+# work_mode = true
+# calendar_enabled = true
 # username = "$${WORK_EMAIL}"
-# password = "$${WORK_EMAIL_PASSWORD}"
+# oauth_client_id = "$${WORK_GOOGLE_CLIENT_ID}"
+# oauth_client_secret = "$${WORK_GOOGLE_CLIENT_SECRET}"
 # schedule = ["*-*-* 00/3:00:00"]
+# auto_learn_rules = false
 # block_dutch = false
 # block_tlds = []
+# vip_domains = []
 """
 }
 
@@ -151,6 +155,11 @@ pub fn load_mail_config(cfg: ada.auto.AppConfig) -> MailConfig needs { std.sys.E
                 port: match tbl.get_int("port") { .Some(p) if p > 0 => p.to_u64(), _ => 993 }
                 username: ada.auto.expand_env_str(tbl.get_str("username") ?? "", cfg.env_overrides)
                 password: ada.auto.expand_env_str(tbl.get_str("password") ?? "", cfg.env_overrides)
+                oauth_client_id: ada.auto.expand_env_str(tbl.get_str("oauth_client_id") ?? "", cfg.env_overrides)
+                oauth_client_secret: ada.auto.expand_env_str(tbl.get_str("oauth_client_secret") ?? "", cfg.env_overrides)
+                token_file: ada.auto.expand_env_str(tbl.get_str("token_file") ?? "", cfg.env_overrides)
+                calendar_enabled: tbl.get_bool("calendar_enabled") ?? ((tbl.get_str("backend") ?? "imap") == "gmail_api")
+                work_mode: tbl.get_bool("work_mode") ?? (acc_id == "work")
                 inbox_mailbox: tbl.get_str("inbox_mailbox") ?? "INBOX"
                 all_mail_mailbox: tbl.get_str("all_mail_mailbox") ?? "[Gmail]/All Mail"
                 archive_mode: tbl.get_str("archive_mode") ?? "gmail_expunge"

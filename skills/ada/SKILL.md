@@ -107,6 +107,15 @@ Ada (`~/.local/bin/ada`) is a native Blood binary (`~/Projects/ada`) backed by S
   ada mail audit personal --ai                          # AI-grouped recurring charges & renewals audit
   ```
 
+- **Work Google Workspace (OAuth2 Gmail API + Google Calendar)**:
+  ```bash
+  ada mail auth work                                     # one-time OAuth2 login (SSH-friendly)
+  ada mail scan work -v && ada mail triage work --dry-run -v
+  ada cal today work                                     # today's meetings + video links
+  ada cal prep work                                      # meeting prep + attendee email context
+  ada auto run work-morning-brief --dry-run --print -v   # full weekday morning prep brief
+  ```
+
 ### 3. Capture, Brain Dumps, Goals, Workouts, Learning & Weekly Agency Mirror
 
 When the user gives a **brain dump** ("here's a brain dump...", "jot this down...", "new goal for this week..."):

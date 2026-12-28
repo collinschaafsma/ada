@@ -9,10 +9,10 @@ test "init and load starter config" {
         let data_dir = std.path.join(tmp.path(), "data")
         let cfg = load_app_config(.Some(cfg_dir), .Some(data_dir))?
         let created = init_config_dir(cfg, false)?
-        assert created.len() == 13
+        assert created.len() == 15
 
         let jobs = load_all_jobs(cfg)?
-        assert jobs.len() == 5
+        assert jobs.len() == 6
         let x_job = load_job(cfg, "x-ai-digest")?
         assert x_job.fetch.kind == "x_browser"
         assert x_job.schedule.len() == 2
@@ -224,7 +224,7 @@ test "systemd sync and lossless TOML toggle" {
 
         let jobs = load_all_jobs(cfg)?
         let r1 = sync_systemd_timers(cfg, jobs, .Some(sdir.clone()), false, false)?
-        assert r1.written.len() == 5
+        assert r1.written.len() == 6
         assert std.sys.Fs.exists(std.path.join(sdir, "ada-x-ai-digest.service"))?
         assert std.sys.Fs.exists(std.path.join(sdir, "ada-ai-research-digest.timer"))?
         assert std.sys.Fs.exists(unmanaged)?
@@ -236,7 +236,7 @@ test "systemd sync and lossless TOML toggle" {
         assert !x_after.enabled
 
         let r2 = sync_systemd_timers(cfg, jobs2, .Some(sdir), false, false)?
-        assert r2.disabled.len() == 1
+        assert r2.disabled.len() == 2
     }
 }
 

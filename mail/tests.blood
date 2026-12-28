@@ -113,3 +113,51 @@ test "mail SQLite scan grouping, rules, and audit log" {
         assert fetched is .Some(a) && a.gm_msgid == "100"
     }
 }
+
+test "Google OAuth code extraction, Gmail API metadata, and Calendar JSON parsing" {
+    let cb = "http://127.0.0.1:8765/callback?code=4%2F0AbCdEf_123&scope=email"
+    assert extract_oauth_code(cb) == "4/0AbCdEf_123"
+    assert gmail_id_to_uid("1945a2b3c4d5e6f7") > 0
+
+    let gmail_json = r#"{
+        "id": "1945a2b3c4d5e6f7",
+        "threadId": "1945a2b3c4d5e6f0",
+        "labelIds": ["INBOX", "CATEGORY_PROMOTIONS"],
+        "snippet": "Big &amp; bold update",
+        "payload": {
+            "headers": [
+                {"name": "From", "value": "Jane Doe <jane@partner.io>"},
+                {"name": "Subject", "value": "Skills platform API review"},
+                {"name": "Date", "value": "Mon, 28 Dec 2026 09:00:00 -0700"}
+            ]
+        }
+    }"#
+    let msg_opt = parse_gmail_api_message(gmail_json)
+    assert msg_opt is .Some(m)
+        && m.gm_msgid == "1945a2b3c4d5e6f7"
+        && m.from_email == "jane@partner.io"
+        && m.subject == "Skills platform API review"
+        && m.snippet == "Big & bold update"
+
+    let cal_json = r#"{
+        "items": [
+            {
+                "id": "ev1",
+                "status": "confirmed",
+                "summary": "Skills Platform Architecture Sync",
+                "start": {"dateTime": "2026-12-28T11:00:00-07:00"},
+                "end": {"dateTime": "2026-12-28T11:45:00-07:00"},
+                "hangoutLink": "https://meet.google.com/abc-defg-hij",
+                "attendees": [
+                    {"email": "me@bfs.inc", "self": true},
+                    {"email": "cofounder@bfs.inc", "displayName": "Alex"}
+                ]
+            }
+        ]
+    }"#
+    let events = parse_calendar_events_json(cal_json)
+    assert events.len() == 1
+    assert events[0].summary == "Skills Platform Architecture Sync"
+    assert events[0].attendee_emails.len() == 1
+    assert events[0].attendee_emails[0] == "cofounder@bfs.inc"
+}

@@ -404,23 +404,35 @@ pub fn clean_inbox_backlog(
     }
 
     if !dry_run && !archive_uids.is_empty() {
-        if verbose {
-            std.sys.Stdio.eprintln("[mail:${acc.id}] Archiving ${archive_uids.len()} messages silently via IMAPS...")
-        }
-        let imap = ImapClient.connect(acc)?
-        let _ = imap.select_mailbox(acc.inbox_mailbox) catch {
-            e => {
-                ImapClient.close(move imap)
-                fail e
+        if acc.backend == "gmail_api" {
+            let msg_ids: Vec<str> = []
+            for pair in to_archive {
+                if !pair.0.gm_msgid.is_empty() { msg_ids.push(pair.0.gm_msgid.clone()) }
             }
-        }
-        let _ = imap.archive_uids(archive_uids, acc.archive_mode) catch {
-            e => {
-                ImapClient.close(move imap)
-                fail e
+            if verbose {
+                std.sys.Stdio.eprintln("[mail:${acc.id}] Archiving ${msg_ids.len()} messages silently via Gmail API...")
             }
+            let token = google_get_access_token(cfg, acc)?
+            let _ = gmail_archive_msg_ids(cfg, token, msg_ids)?
+        } else {
+            if verbose {
+                std.sys.Stdio.eprintln("[mail:${acc.id}] Archiving ${archive_uids.len()} messages silently via IMAPS...")
+            }
+            let imap = ImapClient.connect(acc)?
+            let _ = imap.select_mailbox(acc.inbox_mailbox) catch {
+                e => {
+                    ImapClient.close(move imap)
+                    fail e
+                }
+            }
+            let _ = imap.archive_uids(archive_uids, acc.archive_mode) catch {
+                e => {
+                    ImapClient.close(move imap)
+                    fail e
+                }
+            }
+            ImapClient.close(move imap)
         }
-        ImapClient.close(move imap)
 
         let _ = db.transaction { tx =>
             for pair in to_archive {
@@ -458,6 +470,10 @@ pub fn triage_inbox(
     let db = open_mail_db(cfg.db_path())?
     defer bsqlite.Database.close(move db)
 
+    if acc.backend == "gmail_api" {
+        return triage_gmail_api_locked(cfg, acc, mut db, dry_run, limit_opt, verbose)?
+    }
+
     let imap = ImapClient.connect(acc)?
     let result = triage_locked(cfg, acc, mut imap, mut db, dry_run, limit_opt, verbose) catch {
         e => {
@@ -467,6 +483,123 @@ pub fn triage_inbox(
     }
     ImapClient.close(move imap)
     result
+}
+
+priv fn triage_gmail_api_locked(
+    cfg: ada.auto.AppConfig,
+    acc: MailAccountConfig,
+    mut db: bsqlite.Database,
+    dry_run: bool,
+    limit_opt: Option<u64>,
+    verbose: bool,
+) -> (TriageReport, Vec<(MailMessage, TriageDecision)>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { ada.auto.AdaError } {
+    let (_total, newly_scanned) = scan_gmail_api_inbox(cfg, mut db, acc, .None, verbose)?
+    if verbose {
+        std.sys.Stdio.eprintln("[mail:${acc.id}] Synced Gmail API headers ($newly_scanned newly cached).")
+    }
+
+    let max_n = limit_opt ?? acc.max_triage_per_run
+    let rules = mail_db_list_rules(mut db, acc.id)?
+    let candidates = mail_db_get_inbox_messages(mut db, acc.id, true, max_n)?
+
+    let report = TriageReport { scanned: candidates.len() }
+    let decisions: Vec<(MailMessage, TriageDecision)> = []
+    let unknown: Vec<MailMessage> = []
+
+    for msg in move candidates {
+        match classify_deterministic(acc, rules, msg) {
+            .Some(dec) => {
+                if dec.action == "archive" { report.archived += 1 } else { report.kept += 1 }
+                decisions.push((move msg, move dec))
+            }
+            .None => {
+                unknown.push(move msg)
+            }
+        }
+    }
+
+    if !unknown.is_empty() {
+        let token = google_get_access_token(cfg, acc)?
+        if verbose {
+            std.sys.Stdio.eprintln("[mail:${acc.id}] Fetching snippets for ${unknown.len()} unknown message(s)...")
+        }
+        for i in 0..unknown.len() {
+            if !unknown[i].gm_msgid.is_empty() {
+                if (try gmail_fetch_metadata(token, unknown[i].gm_msgid)) is .Ok(.Some(fresh)) {
+                    unknown[i].snippet = fresh.snippet
+                }
+            }
+        }
+
+        let bsize = if acc.batch_size > 0 { acc.batch_size } else { 25 }
+        let idx: u64 = 0
+        while idx < unknown.len() {
+            let end = if idx + bsize < unknown.len() { idx + bsize } else { unknown.len() }
+            let batch_decisions = classify_batch_with_agy(cfg, acc, unknown.view_of()[idx..end], verbose)?
+            report.llm_classified += (end - idx)
+
+            for k in idx..end {
+                let m = unknown[k].clone()
+                let dec = find_decision_for_uid(batch_decisions, m.uid) ?? TriageDecision {
+                    uid: m.uid
+                    action: "unsure"
+                    category: "unknown"
+                    reason: "missing from classifier output (kept safely)"
+                    rule_source: "agy"
+                }
+                if dec.action == "archive" {
+                    report.archived += 1
+                    if !dry_run && acc.auto_learn_rules && dec.learn_sender && !m.from_email.is_empty() {
+                        mail_db_upsert_rule(mut db, MailRule {
+                            account_id: acc.id.clone()
+                            pattern_type: "email"
+                            pattern: lower_ascii(m.from_email)
+                            action: "archive"
+                            category: dec.category.clone()
+                            source: "auto"
+                            reason: dec.reason.clone()
+                        })?
+                        report.rules_learned += 1
+                    }
+                } else if dec.action == "keep" {
+                    report.kept += 1
+                } else {
+                    report.unsure += 1
+                }
+                decisions.push((move m, move dec))
+            }
+            idx = end
+        }
+    }
+
+    if !dry_run {
+        let archive_ids: Vec<str> = []
+        for pair in decisions {
+            if pair.1.action == "archive" && !pair.0.gm_msgid.is_empty() {
+                archive_ids.push(pair.0.gm_msgid.clone())
+            }
+        }
+        if !archive_ids.is_empty() {
+            if verbose {
+                std.sys.Stdio.eprintln("[mail:${acc.id}] Silently archiving ${archive_ids.len()} message(s) via Gmail API...")
+            }
+            let token = google_get_access_token(cfg, acc)?
+            let _ = gmail_archive_msg_ids(cfg, token, archive_ids)?
+        }
+
+        let _ = db.transaction { tx =>
+            for pair in decisions {
+                let _ = mail_db_log_action(mut tx, acc.id, pair.0, pair.1)?
+                let new_status = if pair.1.action == "archive" { "archived" } else { "kept" }
+                let still_in: i64 = if pair.1.action == "archive" { 0 } else { 1 }
+                mail_db_set_message_status(mut tx, acc.id, pair.0.uid, new_status, still_in)?
+            }
+        } catch {
+            _ => fail .Db { message: "failed persisting Gmail API triage audit log" }
+        }
+    }
+
+    (move report, move decisions)
 }
 
 priv fn triage_locked(
@@ -616,9 +749,14 @@ priv fn classify_batch_with_agy(
     } else {
         ""
     }
+    let mode_header = if acc.work_mode {
+        "You are Ada, triaging a startup CTO's WORK inbox. Be EXTRA conservative: NEVER archive emails from co-founders, customers, prospects, investors, candidates, vendors, legal/accounting, GitHub/Linear/cloud outage alerts, calendar invites, or any real human conversation. Only archive unambiguous cold sales spam, generic SaaS marketing blasts, and promotional newsletters."
+    } else {
+        "You are Ada, my personal inbox triage assistant. Goal: archive noise silently so only real emails from real people and truly important alerts stay in my Inbox."
+    }
 
     let prompt = """
-You are Ada, my personal inbox triage assistant. Goal: archive noise silently so only real emails from real people and truly important alerts stay in my Inbox.
+$mode_header
 
 Rules:
 - "keep": real human writing to me directly, personal replies/threads, security alerts/2FA codes, banking/tax/medical/legal/travel confirmations, or anything requiring my personal action.

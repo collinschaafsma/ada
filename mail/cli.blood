@@ -20,6 +20,7 @@ Usage: ada mail <command> [options]
 Commands:
   init [--force]                         Create ~/.config/ada/mail.toml starter config
   accounts                               List configured mail accounts
+  auth <account> [--code URL_OR_CODE]    Authorize Google Workspace OAuth2 (Gmail API + Calendar)
   scan <account> [--limit N] [-v]        Scan INBOX headers into SQLite & show top senders
   analyze <account> [--top N] [--apply]  Use agy to classify top unknown senders into rules
   clean <account> [--dry-run] [-v]       Apply deterministic rules to archive INBOX backlog
@@ -50,6 +51,7 @@ pub fn dispatch_mail_cli(
     match sub {
         "init" => cmd_mail_init(cfg, rest)?
         "accounts" => cmd_mail_accounts(cfg)?
+        "auth" => cmd_mail_auth(cfg, rest)?
         "scan" => cmd_mail_scan(cfg, rest)?
         "analyze" => cmd_mail_analyze(cfg, rest)?
         "clean" => cmd_mail_clean(cfg, rest)?
@@ -103,6 +105,27 @@ priv fn cmd_mail_accounts(cfg: ada.auto.AppConfig) -> u8 needs { std.sys.Env, st
     0
 }
 
+priv fn cmd_mail_auth(cfg: ada.auto.AppConfig, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { ada.auto.AdaError } {
+    let account_id: str = "work"
+    let code_override: str = ""
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--code" && i + 1 < args.len() {
+            code_override = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if !a.starts_with("-") {
+            account_id = a.clone()
+        }
+        i += 1
+    }
+    let acc = load_mail_account(cfg, account_id)?
+    google_oauth_authorize(cfg, acc, true, code_override)?
+    0
+}
+
 priv fn cmd_mail_scan(cfg: ada.auto.AppConfig, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { ada.auto.AdaError } {
     let account_id: str = "personal"
     let limit_opt: Option<u64> = .None
@@ -128,14 +151,19 @@ priv fn cmd_mail_scan(cfg: ada.auto.AppConfig, args: Vec<str>) -> u8 needs { std
     let db = open_mail_db(cfg.db_path())?
     defer bsqlite.Database.close(move db)
 
-    let imap = ImapClient.connect(acc)?
-    let (total_inbox, fetched_new) = scan_inbox_with_client(mut imap, mut db, acc, limit_opt, verbose) catch {
-        e => {
-            ImapClient.close(move imap)
-            fail e
+    let (total_inbox, fetched_new) = if acc.backend == "gmail_api" {
+        scan_gmail_api_inbox(cfg, mut db, acc, limit_opt, verbose)?
+    } else {
+        let imap = ImapClient.connect(acc)?
+        let pair = scan_inbox_with_client(mut imap, mut db, acc, limit_opt, verbose) catch {
+            e => {
+                ImapClient.close(move imap)
+                fail e
+            }
         }
+        ImapClient.close(move imap)
+        pair
     }
-    ImapClient.close(move imap)
 
     let (cached_inbox, unique_senders) = mail_db_count_inbox(mut db, acc.id)?
     println_out("[${acc.id}] INBOX total=$total_inbox, newly scanned=$fetched_new, cached_in_inbox=$cached_inbox, unique_senders=$unique_senders")
@@ -399,14 +427,20 @@ priv fn cmd_mail_undo(cfg: ada.auto.AppConfig, args: Vec<str>) -> u8 needs { std
         fail .Runtime { message: "action #$aid has no Gmail X-GM-MSGID recorded; cannot restore automatically" }
     }
 
-    let imap = ImapClient.connect(acc)?
-    let restored = imap.unarchive_by_gm_msgid(acc.all_mail_mailbox, act.gm_msgid) catch {
-        e => {
-            ImapClient.close(move imap)
-            fail e
+    let restored = if acc.backend == "gmail_api" {
+        let token = google_get_access_token(cfg, acc)?
+        gmail_unarchive_msg_id(cfg, token, act.gm_msgid)?
+    } else {
+        let imap = ImapClient.connect(acc)?
+        let ok = imap.unarchive_by_gm_msgid(acc.all_mail_mailbox, act.gm_msgid) catch {
+            e => {
+                ImapClient.close(move imap)
+                fail e
+            }
         }
+        ImapClient.close(move imap)
+        ok
     }
-    ImapClient.close(move imap)
 
     if !restored {
         fail .Runtime { message: "could not find message ${act.gm_msgid} in ${acc.all_mail_mailbox}" }

@@ -1053,6 +1053,54 @@ You are Ada, my personal chief-of-staff scanning recent non-archived emails plus
 """
 }
 
+pub fn starter_work_brief_job_toml() -> str {
+    """
+id = "work-morning-brief"
+name = "Work Morning Prep & Open Loops"
+description = "Weekday morning brief with today's Google Calendar meetings, attendee email context, work open loops, and open BFS captures"
+enabled = false
+
+schedule = [
+  "Mon..Fri *-*-* 07:45:00",
+]
+randomized_delay_sec = 120
+
+[fetch]
+type = "command"
+command = "ada cal prep work --dump-context --hours 24"
+max_age_hours = 0
+max_items = 20
+
+[agent]
+mode = "pipe"
+effort = "medium"
+timeout_seconds = 300
+prompt_file = "prompts/work-morning-brief.md"
+include_previous_digest = false
+include_context = true
+
+[deliver]
+type = ["email"]
+to = ""
+subject = "Ada · Work Morning Prep — {{date}}"
+skip_if_empty = true
+notify_on_error = true
+"""
+}
+
+pub fn starter_work_brief_prompt_md() -> str {
+    """
+You are Ada, my technical chief-of-staff preparing me for my workday. Using today's Google Calendar meetings, recent emails with each attendee, recent work inbox messages, and my open work captures, write a crisp 2-minute morning brief in clean Markdown.
+
+## Output Structure
+- **Today's Meetings & Prep** — For each meeting: time, attendees, video link, and 1-2 bullets of context/prep from recent emails or open captures.
+- **Work Open Loops** — Real people (co-founders, customers, partners, candidates, vendors) who look like they're waiting on a reply or decision.
+- **Open Work Captures** — Today's top queued `ada cap` work items so nothing slips.
+
+Omit any section that is empty. Be crisp, concrete, and executive-ready.
+"""
+}
+
 pub fn init_config_dir(cfg: AppConfig, force: bool) -> Vec<str> needs { std.sys.Fs } fails { AdaError } {
     let dirs: Vec<str> = [
         cfg.config_dir.clone(),
@@ -1085,6 +1133,8 @@ pub fn init_config_dir(cfg: AppConfig, force: bool) -> Vec<str> needs { std.sys.
         (std.path.join(cfg.prompts_dir(), "learning-deep-dive.md"), starter_learning_prompt_md()),
         (std.path.join(cfg.jobs_dir(), "life-admin-radar.toml"), starter_life_radar_job_toml()),
         (std.path.join(cfg.prompts_dir(), "life-admin-radar.md"), starter_life_radar_prompt_md()),
+        (std.path.join(cfg.jobs_dir(), "work-morning-brief.toml"), starter_work_brief_job_toml()),
+        (std.path.join(cfg.prompts_dir(), "work-morning-brief.md"), starter_work_brief_prompt_md()),
     ]
     for pair in files {
         let p = pair.0.clone()

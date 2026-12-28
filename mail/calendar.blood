@@ -1,0 +1,225 @@
+namespace ada.mail
+
+priv fn cal_println(s: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$s\n").view_of())
+}
+
+/// Parse Google Calendar v3 `events.list` JSON into normalized CalendarEvent items.
+pub fn parse_calendar_events_json(json_text: str) -> Vec<CalendarEvent> {
+    let doc = std.json.Doc.parse(json_text) catch { _ => return [] }
+    let root = doc.root()
+    let .Some(items) = root.get("items") else { return [] }
+
+    let out: Vec<CalendarEvent> = []
+    let it = items.elems()
+    while it.next(items) is .Some(ev) {
+        let status = match ev.get("status") { .Some(v) => v.as_str() ?? "", .None => "" }
+        if status == "cancelled" { continue }
+
+        let id = match ev.get("id") { .Some(v) => v.as_str() ?? "", .None => "" }
+        let summary = match ev.get("summary") { .Some(v) => v.as_str() ?? "(No title)", .None => "(No title)" }
+        let location = match ev.get("location") { .Some(v) => v.as_str() ?? "", .None => "" }
+        let desc = match ev.get("description") { .Some(v) => v.as_str() ?? "", .None => "" }
+
+        let start_time = match ev.get("start") {
+            .Some(s) => match s.get("dateTime") {
+                .Some(dt) => dt.as_str() ?? ""
+                .None => match s.get("date") { .Some(d) => d.as_str() ?? "", .None => "" }
+            }
+            .None => ""
+        }
+        let end_time = match ev.get("end") {
+            .Some(e) => match e.get("dateTime") {
+                .Some(dt) => dt.as_str() ?? ""
+                .None => match e.get("date") { .Some(d) => d.as_str() ?? "", .None => "" }
+            }
+            .None => ""
+        }
+
+        let meeting_link = match ev.get("hangoutLink") { .Some(v) => v.as_str() ?? "", .None => "" }
+        if meeting_link.is_empty() && (location.starts_with("https://") || location.starts_with("http://")) {
+            meeting_link = location.clone()
+        }
+
+        let attendees: Vec<str> = []
+        let emails: Vec<str> = []
+        if ev.get("attendees") is .Some(a_arr) {
+            let ait = a_arr.elems()
+            while ait.next(a_arr) is .Some(a) {
+                let is_self = match a.get("self") { .Some(v) => v.as_bool() ?? false, .None => false }
+                if is_self { continue }
+                let em = lower_ascii(match a.get("email") { .Some(v) => v.as_str() ?? "", .None => "" })
+                let dn = match a.get("displayName") { .Some(v) => v.as_str() ?? "", .None => "" }
+                let label = if !dn.is_empty() && !em.is_empty() { "$dn <$em>" } else if !em.is_empty() { em.clone() } else { dn }
+                if !label.is_empty() { attendees.push(move label) }
+                if !em.is_empty() { emails.push(move em) }
+            }
+        }
+
+        out.push(CalendarEvent {
+            id: move id
+            summary: move summary
+            start_time: move start_time
+            end_time: move end_time
+            location: move location
+            meeting_link: move meeting_link
+            description: ada.auto.clip_utf8(ada.auto.collapse_ws(desc), 400)
+            attendees: move attendees
+            attendee_emails: move emails
+        })
+    }
+    out
+}
+
+pub fn fetch_upcoming_events(
+    cfg: ada.auto.AppConfig,
+    acc: MailAccountConfig,
+    hours_ahead: u64,
+) -> Vec<CalendarEvent> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ada.auto.AdaError } {
+    if acc.backend != "gmail_api" {
+        fail .Config {
+            message: "calendar requires a Google OAuth2 account (backend = 'gmail_api'). Configure [accounts.${acc.id}] in ~/.config/ada/mail.toml."
+        }
+    }
+    let token = google_get_access_token(cfg, acc)?
+    let now_ts = std.sys.Clock.wall()
+    let end_ts = std.time.Timestamp { ns: now_ts.ns + (hours_ahead.to_i64() * 3600 * 1_000_000_000) }
+    let tmin = std.time.format_datetime_utc(std.time.utc(now_ts))
+    let tmax = std.time.format_datetime_utc(std.time.utc(end_ts))
+
+    let url = "https://www.googleapis.com/calendar/v3/calendars/primary/events?singleEvents=true&orderBy=startTime&timeMin=${url_encode(tmin)}&timeMax=${url_encode(tmax)}&maxResults=30"
+    let body = google_api_get(token, url)?
+    parse_calendar_events_json(body)
+}
+
+/// Build Morning Meeting Prep + Work Open Loops context for `agy -p`.
+pub fn build_work_prep_context(
+    cfg: ada.auto.AppConfig,
+    acc: MailAccountConfig,
+    hours_ahead: u64,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ada.auto.AdaError } {
+    let events = fetch_upcoming_events(cfg, acc, hours_ahead)?
+    let db = open_mail_db(cfg.db_path())?
+    defer bsqlite.Database.close(move db)
+
+    let out: str = "# Work Morning Prep & Open Loops (Account: ${acc.id})\n\n"
+    out.push("## Upcoming Meetings (Next ${hours_ahead}h — ${events.len()} event(s))\n")
+    if events.is_empty() {
+        out.push("- (No meetings on calendar)\n")
+    } else {
+        for ev in events {
+            out.push("### ${ev.summary}\n")
+            out.push("- When: ${ev.start_time} -> ${ev.end_time}\n")
+            if !ev.meeting_link.is_empty() { out.push("- Link: ${ev.meeting_link}\n") }
+            if !ev.attendees.is_empty() {
+                out.push("- Attendees: ${std.text.join(ev.attendees, ", ")}\n")
+            }
+            if !ev.description.is_empty() {
+                out.push("- Agenda/Notes: ${ev.description}\n")
+            }
+            // Surface recent email context from attendees cached in ada.db.
+            for a_email in ev.attendee_emails {
+                let params: Vec<bsqlite.OwnedVal> = [
+                    bsqlite.OwnedVal.text(acc.id),
+                    bsqlite.OwnedVal.text(a_email),
+                ]
+                let rs = db.query_params(
+                    "SELECT date_raw, subject FROM mail_messages WHERE account_id = ? AND from_email = ? ORDER BY uid DESC LIMIT 3",
+                    params.view_of(),
+                ) catch { _ => continue }
+                for r in 0..rs.len() {
+                    let dt = if rs.cell(r, 0) is .Some(v) { ada.auto.clip_utf8(v.as_str() ?? "", 22) } else { "" }
+                    let sub = if rs.cell(r, 1) is .Some(v) { v.as_str() ?? "" } else { "" }
+                    out.push("  - Recent email from $a_email ($dt): $sub\n")
+                }
+            }
+            out.push("\n")
+        }
+    }
+
+    // Recent non-archived work emails for open loops.
+    let work_msgs = mail_db_get_inbox_messages(mut db, acc.id, false, 40)?
+    out.push("## Recent Work Inbox Messages (${work_msgs.len()})\n")
+    for m in work_msgs {
+        if m.subject.starts_with("Ada ·") { continue }
+        out.push("- uid=${m.uid} | date=${ada.auto.clip_utf8(m.date_raw, 22)} | from=${m.from_raw} (${m.from_email}) | subject=${m.subject}\n")
+    }
+
+    // Open BFS captures from `ada cap`.
+    let ldb = ada.life.open_life_db(cfg.db_path())?
+    defer bsqlite.Database.close(move ldb)
+    let caps = ada.life.db_list_captures(mut ldb, false, 25)?
+    out.push("\n## Open Work / BFS Captures\n")
+    for c in caps {
+        if c.kind == "bfs" || c.kind == "idea" || c.kind == "errand" {
+            out.push("- #${c.id} [${c.kind}]: ${c.text}\n")
+        }
+    }
+    out
+}
+
+pub fn dispatch_cal_cli(
+    cfg: ada.auto.AppConfig,
+    args: Vec<str>,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { ada.auto.AdaError } {
+    if !args.is_empty() && (args[0] == "-h" || args[0] == "--help") {
+        cal_println("""
+Usage:
+  ada cal today [account] [--hours 24]     Show upcoming Google Calendar meetings (default: work)
+  ada cal prep [account] [--hours 24] [--dump-context]
+                                           Build meeting prep + attendee email context + work open loops
+""")
+        return 0
+    }
+
+    let sub = if args.is_empty() { "today" } else { args[0].clone() }
+    let account_id: str = "work"
+    let hours: u64 = 24
+    let dump_ctx: bool = false
+
+    let i: u64 = if args.is_empty() { 0 } else { 1 }
+    while i < args.len() {
+        let a = args[i]
+        if a == "--hours" && i + 1 < args.len() {
+            let parsed: Option<u64> = try std.num.parse_u64(args[i + 1])
+            if parsed is .Some(h) && h > 0 { hours = h }
+            i += 2
+            continue
+        }
+        if a == "--dump-context" {
+            dump_ctx = true
+        } else if !a.starts_with("-") {
+            account_id = a.clone()
+        }
+        i += 1
+    }
+
+    let acc = load_mail_account(cfg, account_id)?
+    if sub == "today" {
+        let events = fetch_upcoming_events(cfg, acc, hours)?
+        if events.is_empty() {
+            cal_println("No meetings in the next ${hours}h for '${acc.id}'.")
+            return 0
+        }
+        cal_println("Upcoming meetings (${acc.id}, next ${hours}h):")
+        for ev in events {
+            let att = if ev.attendees.is_empty() { "" } else { "  with ${std.text.join(ev.attendees, ", ")}" }
+            cal_println("  - ${ada.auto.clip_utf8(ev.start_time, 16)}  ${ev.summary}$att")
+            if !ev.meeting_link.is_empty() {
+                cal_println("      link: ${ev.meeting_link}")
+            }
+        }
+        return 0
+    }
+
+    if sub == "prep" {
+        let ctx = build_work_prep_context(cfg, acc, hours)?
+        cal_println(ctx)
+        if !dump_ctx {
+            cal_println("\nTip: Run `ada auto run work-morning-brief --dry-run --print -v` to synthesize your morning meeting prep.")
+        }
+        return 0
+    }
+
+    fail .Config { message: "unknown cal subcommand '$sub' (use today or prep)" }
+}

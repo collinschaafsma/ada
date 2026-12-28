@@ -1,0 +1,376 @@
+namespace ada.mail
+
+/// Parse a Gmail hex message ID into a stable positive 63-bit u64 for the SQLite `uid` PK.
+@overflow(wrap)
+pub fn gmail_id_to_uid(msg_id: str) -> u64 {
+    let val: u64 = 0
+    let ok_hex: bool = !msg_id.is_empty() && msg_id.len() <= 16
+    if ok_hex {
+        for b in std.bytes.of_str(msg_id) {
+            let d = hex_digit(b)
+            if d == 255 {
+                ok_hex = false
+                break
+            }
+            val = (val << 4) | d.to_u64()
+        }
+    }
+    if ok_hex && val > 0 {
+        return val & 0x7FFF_FFFF_FFFF_FFFF
+    }
+    // Fallback deterministic 63-bit FNV-1a hash.
+    let h: u64 = 14695981039346656037
+    for b in std.bytes.of_str(msg_id) {
+        h ^= b.to_u64()
+        h *= 1099511628211
+    }
+    (h & 0x7FFF_FFFF_FFFF_FFFF) | 1
+}
+
+priv fn hex_digit(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { return b - '0' }
+    if b >= 'a' && b <= 'f' { return 10 + (b - 'a') }
+    if b >= 'A' && b <= 'F' { return 10 + (b - 'A') }
+    255
+}
+
+priv fn escape_cfg_str(s: str) -> str {
+    s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "").replace("\r", "")
+}
+
+/// Authenticated HTTPS GET against Google APIs, piping the Bearer header over curl `--config -`.
+pub fn google_api_get(
+    token: str,
+    url: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ada.auto.AdaError } {
+    let curl = ada.auto.find_in_path("curl") ?? ""
+    if curl.is_empty() {
+        fail .Runtime { message: "curl not found in PATH for Google API" }
+    }
+    let cmd = std.sys.command(curl)
+    std.sys.arg(mut cmd, "-fsS")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "25")
+    std.sys.arg(mut cmd, "--config")
+    std.sys.arg(mut cmd, "-")
+
+    let cfg_body = "url = \"${escape_cfg_str(url)}\"\nheader = \"Authorization: Bearer ${escape_cfg_str(token)}\"\n"
+    let child = std.sys.spawn_stdin(cmd) catch {
+        _ => fail .Runtime { message: "failed spawning curl for Google API GET" }
+    }
+    let wrote = try {
+        child.write_all(std.bytes.of_str(cfg_body).view_of())?
+        true
+    } catch {
+        _ => false
+    }
+    if !wrote {
+        child.abort()
+        fail .Runtime { message: "failed piping auth header to curl" }
+    }
+    child.close_stdin()
+    let out = child.close() catch {
+        _ => fail .Runtime { message: "failed waiting for Google API GET response" }
+    }
+    let ok = match out.status { .Code { code } => code == 0, _ => false }
+    if !ok {
+        fail .Runtime { message: "Google API GET failed: ${ada.auto.clip_utf8(out.stderr.trim(), 400)}" }
+    }
+    out.stdout
+}
+
+/// Authenticated HTTPS POST JSON against Google APIs (Bearer token in chmod 600 temp file).
+pub fn google_api_post_json(
+    cfg: ada.auto.AppConfig,
+    token: str,
+    url: str,
+    json_body: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ada.auto.AdaError } {
+    let curl = ada.auto.find_in_path("curl") ?? ""
+    if curl.is_empty() {
+        fail .Runtime { message: "curl not found in PATH for Google API POST" }
+    }
+    std.sys.Fs.make_dir_all(cfg.locks_dir()) catch {
+        _ => fail .Io { message: "failed creating temp dir ${cfg.locks_dir()}" }
+    }
+    let now_ns = std.time.wall_ns()
+    let hdr_path = std.path.join(cfg.locks_dir(), ".gapi-${std.sys.Process.pid()}-${now_ns}.cfg")
+    std.sys.write_text(
+        hdr_path,
+        "header = \"Authorization: Bearer ${escape_cfg_str(token)}\"\n",
+    ) catch {
+        _ => fail .Io { message: "failed writing temporary Google API auth file" }
+    }
+    defer {
+        let _ = try std.sys.Fs.remove(hdr_path)
+    }
+    if ada.auto.find_in_path("chmod") is .Some(chmod_bin) {
+        let ch = std.sys.command(chmod_bin)
+        std.sys.arg(mut ch, "600")
+        std.sys.arg(mut ch, hdr_path)
+        let _ = try std.sys.Process.run_status(ch)
+    }
+
+    let cmd = std.sys.command(curl)
+    std.sys.arg(mut cmd, "-fsS")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "30")
+    std.sys.arg(mut cmd, "-X")
+    std.sys.arg(mut cmd, "POST")
+    std.sys.arg(mut cmd, "--config")
+    std.sys.arg(mut cmd, hdr_path)
+    std.sys.arg(mut cmd, "-H")
+    std.sys.arg(mut cmd, "Content-Type: application/json")
+    std.sys.arg(mut cmd, "--data-binary")
+    std.sys.arg(mut cmd, "@-")
+    std.sys.arg(mut cmd, url)
+
+    let child = std.sys.spawn_stdin(cmd) catch {
+        _ => fail .Runtime { message: "failed spawning curl for Google API POST" }
+    }
+    let wrote = try {
+        child.write_all(std.bytes.of_str(json_body).view_of())?
+        true
+    } catch {
+        _ => false
+    }
+    if !wrote {
+        child.abort()
+        fail .Runtime { message: "failed piping JSON body to curl" }
+    }
+    child.close_stdin()
+    let out = child.close() catch {
+        _ => fail .Runtime { message: "failed waiting for Google API POST response" }
+    }
+    let ok = match out.status { .Code { code } => code == 0, _ => false }
+    if !ok {
+        fail .Runtime { message: "Google API POST failed: ${ada.auto.clip_utf8(out.stderr.trim(), 400)}" }
+    }
+    out.stdout
+}
+
+/// List all message IDs currently in Gmail INBOX (paginated).
+pub fn gmail_list_inbox_ids(
+    token: str,
+    max_total_opt: Option<u64>,
+) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ada.auto.AdaError } {
+    let ids: Vec<str> = []
+    let page_token: str = ""
+    let max_pages: u64 = 30
+
+    for _p in 0..max_pages {
+        let url = if page_token.is_empty() {
+            "https://gmail.googleapis.com/gmail/v1/users/me/messages?labelIds=INBOX&maxResults=500"
+        } else {
+            "https://gmail.googleapis.com/gmail/v1/users/me/messages?labelIds=INBOX&maxResults=500&pageToken=${url_encode(page_token)}"
+        }
+        let body = google_api_get(token, url)?
+        let doc = std.json.Doc.parse(body) catch {
+            _ => fail .Runtime { message: "invalid JSON from Gmail messages.list" }
+        }
+        let root = doc.root()
+        if root.get("messages") is .Some(arr) {
+            let it = arr.elems()
+            while it.next(arr) is .Some(m) {
+                if m.get("id") is .Some(iv) {
+                    let mid = iv.as_str() ?? ""
+                    if !mid.is_empty() {
+                        ids.push(move mid)
+                        if max_total_opt is .Some(cap) && cap > 0 && ids.len() >= cap {
+                            return ids
+                        }
+                    }
+                }
+            }
+        }
+        page_token = match root.get("nextPageToken") {
+            .Some(n) => n.as_str() ?? ""
+            .None => ""
+        }
+        if page_token.is_empty() { break }
+    }
+    ids
+}
+
+/// Parse a single Gmail API `messages.get?format=metadata` JSON response into MailMessage.
+pub fn parse_gmail_api_message(json_text: str) -> Option<MailMessage> {
+    let doc = std.json.Doc.parse(json_text) catch { _ => return .None }
+    let root = doc.root()
+    let id = match root.get("id") { .Some(v) => v.as_str() ?? "", .None => "" }
+    if id.is_empty() { return .None }
+    let thrid = match root.get("threadId") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let snippet = match root.get("snippet") { .Some(v) => v.as_str() ?? "", .None => "" }
+
+    let labels: Vec<str> = []
+    if root.get("labelIds") is .Some(larr) {
+        let lit = larr.elems()
+        while lit.next(larr) is .Some(lv) {
+            let ls = lv.as_str() ?? ""
+            if !ls.is_empty() { labels.push(move ls) }
+        }
+    }
+
+    let from_raw: str = ""
+    let subject: str = ""
+    let date_raw: str = ""
+    let list_unsub: str = ""
+    let auto_sub: str = ""
+    let precedence: str = ""
+    let content_lang: str = ""
+
+    if root.get("payload") is .Some(pl) {
+        if pl.get("headers") is .Some(harr) {
+            let hit = harr.elems()
+            while hit.next(harr) is .Some(h) {
+                let name = lower_ascii(match h.get("name") { .Some(v) => v.as_str() ?? "", .None => "" })
+                let val = match h.get("value") { .Some(v) => v.as_str() ?? "", .None => "" }
+                match name {
+                    "from" => from_raw = val
+                    "subject" => subject = val
+                    "date" => date_raw = val
+                    "list-unsubscribe" => list_unsub = val
+                    "auto-submitted" => auto_sub = lower_ascii(val)
+                    "precedence" => precedence = lower_ascii(val)
+                    "content-language" => content_lang = lower_ascii(val)
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let (email, dom) = extract_email_and_domain(from_raw)
+    .Some(MailMessage {
+        uid: gmail_id_to_uid(id)
+        gm_msgid: move id
+        gm_thrid: move thrid
+        gm_labels: std.text.join(labels, ",")
+        from_raw: move from_raw
+        from_email: move email
+        from_domain: move dom
+        subject: move subject
+        date_raw: move date_raw
+        list_unsubscribe: move list_unsub
+        auto_submitted: move auto_sub
+        precedence: move precedence
+        content_language: move content_lang
+        snippet: ada.auto.clip_utf8(xml.decode(std.bytes.of_str(snippet).view_of()), 500)
+    })
+}
+
+pub fn gmail_fetch_metadata(
+    token: str,
+    msg_id: str,
+) -> Option<MailMessage> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ada.auto.AdaError } {
+    let url = "https://gmail.googleapis.com/gmail/v1/users/me/messages/$msg_id?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Date&metadataHeaders=List-Unsubscribe&metadataHeaders=Auto-Submitted&metadataHeaders=Precedence&metadataHeaders=Content-Language"
+    let body = google_api_get(token, url)?
+    parse_gmail_api_message(body)
+}
+
+/// Silently archive Gmail message IDs via `batchModify` (removes INBOX label, keeps in All Mail).
+pub fn gmail_archive_msg_ids(
+    cfg: ada.auto.AppConfig,
+    token: str,
+    msg_ids: Vec<str>,
+) -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ada.auto.AdaError } {
+    if msg_ids.is_empty() { return 0 }
+    let total: u64 = 0
+    let idx: u64 = 0
+    while idx < msg_ids.len() {
+        let end = if idx + 500 < msg_ids.len() { idx + 500 } else { msg_ids.len() }
+        let encoded_ids: Vec<str> = []
+        for k in idx..end {
+            if !msg_ids[k].is_empty() {
+                encoded_ids.push(std.json.encode(msg_ids[k]))
+            }
+        }
+        if !encoded_ids.is_empty() {
+            let body = "{\"ids\":[${std.text.join(encoded_ids, ",")}],\"removeLabelIds\":[\"INBOX\"]}"
+            let _ = google_api_post_json(
+                cfg,
+                token,
+                "https://gmail.googleapis.com/gmail/v1/users/me/messages/batchModify",
+                body,
+            )?
+            total += encoded_ids.len()
+        }
+        idx = end
+    }
+    total
+}
+
+/// Restore one archived message back to INBOX via Gmail API `messages.modify`.
+pub fn gmail_unarchive_msg_id(
+    cfg: ada.auto.AppConfig,
+    token: str,
+    msg_id: str,
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ada.auto.AdaError } {
+    if msg_id.is_empty() { return false }
+    let url = "https://gmail.googleapis.com/gmail/v1/users/me/messages/$msg_id/modify"
+    let _ = google_api_post_json(cfg, token, url, "{\"addLabelIds\":[\"INBOX\"]}")?
+    true
+}
+
+/// Sync Gmail REST API INBOX metadata into `ada.db` (skips already cached messages).
+pub fn scan_gmail_api_inbox(
+    cfg: ada.auto.AppConfig,
+    mut db: bsqlite.Database,
+    acc: MailAccountConfig,
+    max_fetch_opt: Option<u64>,
+    verbose: bool,
+) -> (u64, u64) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { ada.auto.AdaError } {
+    let token = google_get_access_token(cfg, acc)?
+    let all_ids = gmail_list_inbox_ids(token, .None)?
+    if verbose {
+        std.sys.Stdio.eprintln("[mail:${acc.id}] Gmail API INBOX has ${all_ids.len()} message(s).")
+    }
+
+    let existing = mail_db_existing_uids(mut db, acc.id)?
+    let cached_uids: Vec<u64> = []
+    let missing_ids: Vec<str> = []
+    for mid in all_ids {
+        let uid = gmail_id_to_uid(mid)
+        if existing.contains(uid) {
+            cached_uids.push(uid)
+        } else {
+            missing_ids.push(mid.clone())
+        }
+    }
+
+    if max_fetch_opt is .Some(cap) && cap > 0 && missing_ids.len() > cap {
+        missing_ids.truncate(cap)
+    }
+
+    mail_db_reset_inbox_flags(mut db, acc.id)?
+    if !cached_uids.is_empty() {
+        let _ = db.transaction { tx =>
+            mail_db_mark_in_inbox(mut tx, acc.id, cached_uids.clone())?
+        } catch {
+            _ => fail .Db { message: "failed updating cached Gmail API in_inbox flags" }
+        }
+    }
+
+    let fetched: u64 = 0
+    let batch: Vec<MailMessage> = []
+    for i in 0..missing_ids.len() {
+        let mid = missing_ids[i]
+        if gmail_fetch_metadata(token, mid)? is .Some(msg) {
+            batch.push(move msg)
+            fetched += 1
+        }
+        if batch.len() >= 25 || i + 1 == missing_ids.len() {
+            if !batch.is_empty() {
+                let to_save = std.mem.take(mut batch)
+                let _ = db.transaction { tx =>
+                    let _ = mail_db_upsert_messages(mut tx, acc.id, to_save.clone())?
+                } catch {
+                    _ => fail .Db { message: "failed saving Gmail API metadata batch" }
+                }
+            }
+            if verbose && missing_ids.len() > 25 {
+                std.sys.Stdio.eprintln("[mail:${acc.id}] Scanned $fetched / ${missing_ids.len()} new messages...")
+            }
+        }
+    }
+
+    (all_ids.len(), fetched)
+}

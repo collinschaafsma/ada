@@ -1,0 +1,329 @@
+namespace ada.mail
+
+@derive(std.Json)
+pub struct OAuthTokenStore {
+    pub access_token: str = ""
+    pub refresh_token: str = ""
+    pub expires_at: i64 = 0
+    pub scope: str = ""
+}
+
+pub fn account_token_path(cfg: ada.auto.AppConfig, acc: MailAccountConfig) -> str needs { std.sys.Env } {
+    if !acc.token_file.is_empty() {
+        return ada.auto.expand_tilde(acc.token_file)
+    }
+    std.path.join(std.path.join(cfg.data_dir, "tokens"), "${acc.id}.json")
+}
+
+pub fn url_encode(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() * 2)
+    let hex = "0123456789ABCDEF"
+    for b in std.bytes.of_str(s) {
+        let safe = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.' || b == '~'
+        if safe {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            let hi = (b >> 4).to_u64()
+            let lo = (b & 15).to_u64()
+            out.push_byte(hex.byte(hi))
+            out.push_byte(hex.byte(lo))
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn build_google_auth_url(
+    client_id: str,
+    redirect_uri: str,
+    include_calendar: bool,
+) -> str {
+    let scopes = if include_calendar {
+        "https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/calendar.readonly"
+    } else {
+        "https://www.googleapis.com/auth/gmail.modify"
+    }
+    "https://accounts.google.com/o/oauth2/v2/auth?client_id=${url_encode(client_id)}&redirect_uri=${url_encode(redirect_uri)}&response_type=code&scope=${url_encode(scopes)}&access_type=offline&prompt=consent"
+}
+
+/// Extract the `code` query parameter from either a full callback URL or a raw code string.
+pub fn extract_oauth_code(input: str) -> str {
+    let trimmed = input.trim()
+    if !trimmed.contains("code=") {
+        return trimmed
+    }
+    let idx = trimmed.find("code=") catch { std.NotFound => return trimmed }
+    let start = idx + 5
+    let rest_v: view str = trimmed[start..]
+    let rest = rest_v.to_owned()
+    let end = rest.find("&") catch { std.NotFound => rest.len() }
+    let code_v: view str = rest[0..end]
+    url_decode(code_v.to_owned())
+}
+
+pub fn url_decode(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let bytes = std.bytes.of_str(s)
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == '%' && i + 2 < bytes.len() {
+            let hi = hex_val(bytes[i + 1])
+            let lo = hex_val(bytes[i + 2])
+            if hi < 16 && lo < 16 {
+                out.push_byte((hi * 16) + lo)
+                i += 3
+                continue
+            }
+        } else if b == '+' {
+            out.push_byte(' ')
+            i += 1
+            continue
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn hex_val(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { return b - '0' }
+    if b >= 'a' && b <= 'f' { return 10 + (b - 'a') }
+    if b >= 'A' && b <= 'F' { return 10 + (b - 'A') }
+    255
+}
+
+priv fn save_token_store(
+    path: str,
+    store: OAuthTokenStore,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ada.auto.AdaError } {
+    let parent = std.path.parent(path) catch { std.NotFound => "" }
+    if !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent) catch {
+            _ => fail .Io { message: "failed creating token dir $parent" }
+        }
+    }
+    let encoded = std.json.encode(store)
+    std.sys.write_text(path, "$encoded\n") catch {
+        _ => fail .Io { message: "failed writing token file $path" }
+    }
+    if ada.auto.find_in_path("chmod") is .Some(chmod_bin) {
+        let ch = std.sys.command(chmod_bin)
+        std.sys.arg(mut ch, "600")
+        std.sys.arg(mut ch, path)
+        let _ = try std.sys.Process.run_status(ch)
+    }
+}
+
+priv fn post_oauth_form(
+    form_body: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ada.auto.AdaError } {
+    let curl = ada.auto.find_in_path("curl") ?? ""
+    if curl.is_empty() {
+        fail .Runtime { message: "curl not found in PATH for Google OAuth2" }
+    }
+    let cmd = std.sys.command(curl)
+    std.sys.arg(mut cmd, "-sS")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "25")
+    std.sys.arg(mut cmd, "-X")
+    std.sys.arg(mut cmd, "POST")
+    std.sys.arg(mut cmd, "-H")
+    std.sys.arg(mut cmd, "Content-Type: application/x-www-form-urlencoded")
+    std.sys.arg(mut cmd, "--data-binary")
+    std.sys.arg(mut cmd, "@-")
+    std.sys.arg(mut cmd, "https://oauth2.googleapis.com/token")
+
+    // Pipe client_secret/code/refresh_token over stdin so secrets never appear in ps argv.
+    let child = std.sys.spawn_stdin(cmd) catch {
+        _ => fail .Runtime { message: "failed spawning curl for Google token exchange" }
+    }
+    let ok_write = try {
+        child.write_all(std.bytes.of_str(form_body).view_of())?
+        true
+    } catch {
+        _ => false
+    }
+    if !ok_write {
+        child.abort()
+        fail .Runtime { message: "failed writing OAuth form payload to curl" }
+    }
+    child.close_stdin()
+    let out = child.close() catch {
+        _ => fail .Runtime { message: "failed waiting for Google OAuth token response" }
+    }
+    let ok = match out.status { .Code { code } => code == 0, _ => false }
+    if !ok {
+        fail .Runtime { message: "Google OAuth request failed: ${ada.auto.clip_utf8(out.stderr.trim(), 300)}" }
+    }
+    out.stdout
+}
+
+/// Interactive OAuth2 login flow (supports `--manual` paste-URL for SSH AND local loopback).
+pub fn google_oauth_authorize(
+    cfg: ada.auto.AppConfig,
+    acc: MailAccountConfig,
+    force_manual: bool,
+    code_override: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { ada.auto.AdaError } {
+    if acc.oauth_client_id.is_empty() || acc.oauth_client_secret.is_empty() {
+        fail .Config {
+            message: "missing oauth_client_id or oauth_client_secret for account '${acc.id}'. Add WORK_GOOGLE_CLIENT_ID and WORK_GOOGLE_CLIENT_SECRET to ~/.config/ada/.env."
+        }
+    }
+
+    let redirect_uri = "http://127.0.0.1:8765/callback"
+    let auth_url = build_google_auth_url(acc.oauth_client_id, redirect_uri, acc.calendar_enabled)
+    let _ = force_manual
+
+    let auth_code = if !code_override.is_empty() {
+        extract_oauth_code(code_override)
+    } else {
+        let prompt_txt = """
+1. Open this URL in your browser (laptop or desktop) and sign in with your Google Workspace account:
+
+   $auth_url
+
+2. Click Allow. Your browser will redirect to http://127.0.0.1:8765/callback?code=...
+   (If you are on SSH, the page will say "connection refused" — that's expected!)
+3. Copy the FULL URL from your browser's address bar and paste it below:
+"""
+        let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$prompt_txt\nRedirect URL (or code): ").view_of())
+        let raw_line = read_stdin_single_line()?
+        extract_oauth_code(raw_line)
+    }
+
+    if auth_code.is_empty() {
+        fail .Config { message: "no OAuth authorization code provided" }
+    }
+
+    let body = "code=${url_encode(auth_code)}&client_id=${url_encode(acc.oauth_client_id)}&client_secret=${url_encode(acc.oauth_client_secret)}&redirect_uri=${url_encode(redirect_uri)}&grant_type=authorization_code"
+    let resp_json = post_oauth_form(body)?
+    let doc = std.json.Doc.parse(resp_json) catch {
+        _ => fail .Runtime { message: "invalid JSON from Google OAuth endpoint" }
+    }
+    let root = doc.root()
+    if root.get("error") is .Some(err_n) {
+        let err_s = err_n.as_str() ?? "oauth_error"
+        let desc = match root.get("error_description") { .Some(d) => d.as_str() ?? "", .None => "" }
+        fail .Runtime { message: "Google OAuth rejected code ($err_s): $desc" }
+    }
+
+    let access_tok = match root.get("access_token") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let refresh_tok = match root.get("refresh_token") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let expires_in = match root.get("expires_in") { .Some(v) => v.as_i64() ?? 3600, .None => 3600 }
+    let scope = match root.get("scope") { .Some(v) => v.as_str() ?? "", .None => "" }
+    if access_tok.is_empty() {
+        fail .Runtime { message: "Google OAuth response contained no access_token" }
+    }
+
+    let tok_path = account_token_path(cfg, acc)
+    // Preserve an existing refresh_token if Google omitted one on re-auth.
+    let final_refresh = if !refresh_tok.is_empty() {
+        refresh_tok
+    } else if (std.sys.Fs.exists(tok_path) ?? false) {
+        let old_txt = std.sys.Fs.read_text(tok_path) ?? ""
+        let old = std.json.decode<OAuthTokenStore>(old_txt) catch { _ => OAuthTokenStore {} }
+        old.refresh_token
+    } else {
+        ""
+    }
+
+    let now_sec: i64 = std.time.wall_ns() / 1_000_000_000
+    save_token_store(tok_path, OAuthTokenStore {
+        access_token: move access_tok
+        refresh_token: move final_refresh
+        expires_at: now_sec + expires_in
+        scope: move scope
+    })?
+
+    let _ = try std.sys.Stdio.write_out(
+        std.bytes.of_str("Saved Google OAuth2 tokens (chmod 600) to $tok_path.\n").view_of()
+    )
+}
+
+/// Return a valid OAuth2 Bearer access token, automatically refreshing when expired.
+pub fn google_get_access_token(
+    cfg: ada.auto.AppConfig,
+    acc: MailAccountConfig,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ada.auto.AdaError } {
+    let tok_path = account_token_path(cfg, acc)
+    if !(std.sys.Fs.exists(tok_path) ?? false) {
+        fail .Config {
+            message: "no OAuth token found at $tok_path. Run `ada mail auth ${acc.id}` first."
+        }
+    }
+    let raw = std.sys.Fs.read_text(tok_path) catch {
+        _ => fail .Io { message: "failed reading token file $tok_path" }
+    }
+    let store = std.json.decode<OAuthTokenStore>(raw) catch {
+        _ => fail .Config { message: "corrupted token file $tok_path; re-run `ada mail auth ${acc.id}`" }
+    }
+
+    let now_sec: i64 = std.time.wall_ns() / 1_000_000_000
+    if !store.access_token.is_empty() && store.expires_at > now_sec + 120 {
+        return store.access_token
+    }
+
+    if store.refresh_token.is_empty() {
+        fail .Config {
+            message: "access token expired and no refresh_token stored in $tok_path. Re-run `ada mail auth ${acc.id}`."
+        }
+    }
+    if acc.oauth_client_id.is_empty() || acc.oauth_client_secret.is_empty() {
+        fail .Config {
+            message: "missing oauth_client_id or oauth_client_secret to refresh Google token for '${acc.id}'"
+        }
+    }
+
+    let body = "client_id=${url_encode(acc.oauth_client_id)}&client_secret=${url_encode(acc.oauth_client_secret)}&refresh_token=${url_encode(store.refresh_token)}&grant_type=refresh_token"
+    let resp_json = post_oauth_form(body)?
+    let doc = std.json.Doc.parse(resp_json) catch {
+        _ => fail .Runtime { message: "invalid JSON from Google token refresh" }
+    }
+    let root = doc.root()
+    if root.get("error") is .Some(err_n) {
+        let err_s = err_n.as_str() ?? "refresh_error"
+        fail .Runtime { message: "Google token refresh failed ($err_s); re-run `ada mail auth ${acc.id}`" }
+    }
+    let new_tok = match root.get("access_token") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let expires_in = match root.get("expires_in") { .Some(v) => v.as_i64() ?? 3600, .None => 3600 }
+    if new_tok.is_empty() {
+        fail .Runtime { message: "Google token refresh returned empty access_token" }
+    }
+
+    save_token_store(tok_path, OAuthTokenStore {
+        access_token: new_tok.clone()
+        refresh_token: store.refresh_token.clone()
+        expires_at: now_sec + expires_in
+        scope: store.scope.clone()
+    })?
+    new_tok
+}
+
+priv fn read_stdin_single_line() -> str needs { std.sys.Stdio } fails { ada.auto.AdaError } {
+    let buf = std.bytes.Bytes.with_capacity(512)
+    let tmp = std.bytes.Bytes.with_capacity(512)
+    loop {
+        tmp.clear()
+        let n = std.sys.Stdio.read_in(mut tmp) catch {
+            _ => fail .Io { message: "failed reading authorization code from stdin" }
+        }
+        if n == 0 { break }
+        let done: bool = false
+        for b in tmp.view_of() {
+            if b == '\n' {
+                done = true
+                break
+            }
+            if b != '\r' { buf.push_byte(b) }
+        }
+        if done { break }
+    }
+    buf.to_str() catch {
+        _ => fail .Config { message: "invalid UTF-8 in authorization code" }
+    }
+}

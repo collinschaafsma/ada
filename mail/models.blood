@@ -9,6 +9,11 @@ pub struct MailAccountConfig {
     pub port: u64 = 993
     pub username: str = ""
     pub password: str = ""
+    pub oauth_client_id: str = ""
+    pub oauth_client_secret: str = ""
+    pub token_file: str = ""
+    pub calendar_enabled: bool = false
+    pub work_mode: bool = false
     pub inbox_mailbox: str = "INBOX"
     pub all_mail_mailbox: str = "[Gmail]/All Mail"
     pub archive_mode: str = "gmail_expunge" // "gmail_expunge" | "move_archive"
@@ -97,4 +102,16 @@ pub struct TriageReport {
     pub unsure: u64 = 0
     pub llm_classified: u64 = 0
     pub rules_learned: u64 = 0
+}
+
+pub struct CalendarEvent {
+    pub id: str
+    pub summary: str
+    pub start_time: str
+    pub end_time: str
+    pub location: str = ""
+    pub meeting_link: str = ""
+    pub description: str = ""
+    pub attendees: Vec<str> = []
+    pub attendee_emails: Vec<str> = []
 }
