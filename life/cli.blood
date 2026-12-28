@@ -1,0 +1,562 @@
+namespace ada.life
+
+priv fn println_out(s: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$s\n").view_of())
+}
+
+priv fn pad_r(s: str, w: u64) -> str {
+    if s.len() >= w { return s.clone() }
+    let out = s.clone()
+    for _i in 0..(w - s.len()) { out.push(" ") }
+    out
+}
+
+priv fn lower_s(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for b in std.bytes.of_str(s) {
+        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32) } else { out.push_byte(b) }
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Infer capture kind from natural voice/CLI phrasing.
+pub fn infer_capture_kind(text: str) -> str {
+    let l = lower_s(text)
+    if l.starts_with("learn:") || l.contains("paper") || l.contains("read ") || l.contains("study ") || l.contains("http://") || l.contains("https://") {
+        return "learn"
+    }
+    if l.starts_with("workout:") || l.starts_with("ride:") || l.starts_with("gym:") || l.contains("cycling") || l.contains("dirt bike") || l.contains("dirtbike") || l.contains("zwift") || l.contains("lift") || l.contains("miles") {
+        return "health"
+    }
+    if l.starts_with("bfs:") || l.starts_with("orca:") || l.contains("orca") || l.contains("bfs") || l.contains("skills platform") || l.contains("cofounder") {
+        return "bfs"
+    }
+    if l.starts_with("buy ") || l.starts_with("order ") || l.starts_with("call ") || l.starts_with("book ") || l.starts_with("pay ") || l.starts_with("schedule ") || l.starts_with("fix ") || l.starts_with("errand:") {
+        return "errand"
+    }
+    if l.starts_with("idea:") || l.contains("idea ") {
+        return "idea"
+    }
+    "note"
+}
+
+// ===========================================================================
+// `ada cap` — Frictionless CLI / Superwhisper voice capture
+// ===========================================================================
+
+pub fn dispatch_cap_cli(
+    cfg: ada.auto.AppConfig,
+    args: Vec<str>,
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ada.auto.AdaError } {
+    if !args.is_empty() && (args[0] == "-h" || args[0] == "--help") {
+        println_out("""
+Usage:
+  ada cap <text...> [--kind errand|bfs|health|learn|idea|note]
+  echo "buy brake pads" | ada cap
+  ada cap list [--all]
+  ada cap done <id>
+  ada cap rm <id>
+""")
+        return 0
+    }
+
+    let db = open_life_db(cfg.db_path())?
+    defer bsqlite.Database.close(move db)
+
+    if args.is_empty() || args[0] == "list" {
+        let include_all = args.contains("--all")
+        let items = db_list_captures(mut db, include_all, 50)?
+        if items.is_empty() {
+            println_out("No captures yet. Try: ada cap \"order fork oil for dirt bike\"")
+            return 0
+        }
+        for c in items {
+            let mark = if c.status == "done" { "[x]" } else { "[ ]" }
+            let day = ada.auto.clip_utf8(c.created_at, 10)
+            println_out("  $mark #${pad_r(std.text.show(c.id), 4)} ${pad_r("[${c.kind}]", 9)} $day  ${c.text}")
+        }
+        return 0
+    }
+
+    if args[0] == "done" && args.len() >= 2 {
+        let id_opt: Option<u64> = try std.num.parse_u64(args[1])
+        let .Some(n) = id_opt else { fail .Config { message: "invalid capture id: ${args[1]}" } }
+        let updated = db_complete_capture(mut db, n.to_i64())?
+        println_out("Marked $updated capture(s) done (#$n).")
+        return 0
+    }
+    if (args[0] == "rm" || args[0] == "delete") && args.len() >= 2 {
+        let id_opt: Option<u64> = try std.num.parse_u64(args[1])
+        let .Some(n) = id_opt else { fail .Config { message: "invalid capture id: ${args[1]}" } }
+        let deleted = db_delete_capture(mut db, n.to_i64())?
+        println_out("Removed $deleted capture(s) (#$n).")
+        return 0
+    }
+
+    // Parse capture text + optional `--kind`.
+    let kind_override: str = ""
+    let words: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        if (args[i] == "--kind" || args[i] == "-k") && i + 1 < args.len() {
+            kind_override = lower_s(args[i + 1].trim())
+            i += 2
+            continue
+        }
+        words.push(args[i].clone())
+        i += 1
+    }
+    let text = std.text.join(words, " ").trim()
+    if text.is_empty() {
+        fail .Config { message: "capture text cannot be empty" }
+    }
+    let kind = if !kind_override.is_empty() { kind_override } else { infer_capture_kind(text) }
+    let id = db_add_capture(mut db, text, kind)?
+    println_out("Captured #$id [$kind]: $text")
+
+    // Convenience: if it's a learning URL/note, also mirror to learning_queue when prefixed with `learn:`.
+    if kind == "learn" && (lower_s(text).starts_with("learn:") || text.contains("http://") || text.contains("https://")) {
+        let lid = db_add_learn(mut db, text, extract_first_url(text), "captured", "")?
+        println_out("  -> Also queued in `ada learn` (#$lid)")
+    }
+    0
+}
+
+priv fn extract_first_url(s: str) -> str {
+    let parts = s.split(" ")
+    for p in parts {
+        let t = p.trim()
+        if t.starts_with("https://") || t.starts_with("http://") {
+            return t
+        }
+    }
+    ""
+}
+
+// ===========================================================================
+// `ada goals`
+// ===========================================================================
+
+pub fn dispatch_goals_cli(
+    cfg: ada.auto.AppConfig,
+    args: Vec<str>,
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ada.auto.AdaError } {
+    if !args.is_empty() && (args[0] == "-h" || args[0] == "--help") {
+        println_out("""
+Usage:
+  ada goals                                List active goals
+  ada goals list [--all]                   List goals
+  ada goals add <title> [--area company|health|learning|personal] [--target "..."]
+  ada goals done <id>                      Mark goal completed
+  ada goals rm <id>                        Delete goal
+""")
+        return 0
+    }
+
+    let db = open_life_db(cfg.db_path())?
+    defer bsqlite.Database.close(move db)
+
+    if args.is_empty() || args[0] == "list" {
+        let all = args.contains("--all")
+        let goals = db_list_goals(mut db, all)?
+        if goals.is_empty() {
+            println_out("No active goals yet. Add one with: ada goals add \"Ship Orca v1\" --area company")
+            return 0
+        }
+        for g in goals {
+            let mark = if g.status == "done" { "[x]" } else { "[*]" }
+            let tgt = if g.target.is_empty() { "" } else { " (target: ${g.target})" }
+            println_out("  $mark #${pad_r(std.text.show(g.id), 4)} ${pad_r("[${g.area}]", 11)} ${g.title}$tgt")
+        }
+        return 0
+    }
+
+    if args[0] == "add" {
+        let area: str = "company"
+        let target: str = ""
+        let words: Vec<str> = []
+        let i: u64 = 1
+        while i < args.len() {
+            if (args[i] == "--area" || args[i] == "-a") && i + 1 < args.len() {
+                area = lower_s(args[i + 1].trim())
+                i += 2
+                continue
+            }
+            if (args[i] == "--target" || args[i] == "-t") && i + 1 < args.len() {
+                target = args[i + 1].trim()
+                i += 2
+                continue
+            }
+            words.push(args[i].clone())
+            i += 1
+        }
+        let title = std.text.join(words, " ").trim()
+        if title.is_empty() { fail .Config { message: "missing goal title" } }
+        let id = db_add_goal(mut db, title, area, target)?
+        println_out("Added goal #$id [$area]: $title")
+        return 0
+    }
+
+    if args[0] == "done" && args.len() >= 2 {
+        let id_opt: Option<u64> = try std.num.parse_u64(args[1])
+        let .Some(n) = id_opt else { fail .Config { message: "invalid goal id: ${args[1]}" } }
+        let u = db_set_goal_status(mut db, n.to_i64(), "done")?
+        println_out("Marked $u goal(s) done (#$n).")
+        return 0
+    }
+    if (args[0] == "rm" || args[0] == "delete") && args.len() >= 2 {
+        let id_opt: Option<u64> = try std.num.parse_u64(args[1])
+        let .Some(n) = id_opt else { fail .Config { message: "invalid goal id: ${args[1]}" } }
+        let d = db_delete_goal(mut db, n.to_i64())?
+        println_out("Removed $d goal(s) (#$n).")
+        return 0
+    }
+    fail .Config { message: "unknown goals command: ${args[0]}" }
+}
+
+// ===========================================================================
+// `ada workout`
+// ===========================================================================
+
+pub fn dispatch_workout_cli(
+    cfg: ada.auto.AppConfig,
+    args: Vec<str>,
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ada.auto.AdaError } {
+    if !args.is_empty() && (args[0] == "-h" || args[0] == "--help") {
+        println_out("""
+Usage:
+  ada workout                              List recent workouts
+  ada workout <activity> <minutes> [notes...]
+      Examples:
+        ada workout cycling 60 "Zone 2 gravel ride"
+        ada workout dirtbike 90 "Single track"
+        ada workout gym 45 "Upper body + core"
+""")
+        return 0
+    }
+
+    let db = open_life_db(cfg.db_path())?
+    defer bsqlite.Database.close(move db)
+
+    if args.is_empty() || args[0] == "list" {
+        let list = db_list_workouts(mut db, 20)?
+        if list.is_empty() {
+            println_out("No workouts logged yet. Try: ada workout cycling 60 \"Zone 2\"")
+            return 0
+        }
+        for w in list {
+            let day = ada.auto.clip_utf8(w.logged_at, 10)
+            let dur = if w.duration_min > 0 { "${w.duration_min}m" } else { "-" }
+            println_out("  #${pad_r(std.text.show(w.id), 4)} $day  ${pad_r(w.activity, 11)} ${pad_r(dur, 6)} ${w.notes}")
+        }
+        return 0
+    }
+
+    let activity = lower_s(args[0].trim())
+    let duration_min: i64 = 0
+    let note_start: u64 = 1
+    if args.len() >= 2 {
+        let parsed: Option<u64> = try std.num.parse_u64(args[1].trim())
+        if parsed is .Some(mins) {
+            duration_min = mins.to_i64()
+            note_start = 2
+        }
+    }
+    let note_parts: Vec<str> = []
+    for k in note_start..args.len() { note_parts.push(args[k].clone()) }
+    let notes = std.text.join(note_parts, " ").trim()
+    let id = db_add_workout(mut db, activity, duration_min, notes)?
+    println_out("Logged workout #$id: $activity (${duration_min}m) $notes")
+    0
+}
+
+// ===========================================================================
+// `ada learn` — Active Learning Queue + Deep-Dive Context
+// ===========================================================================
+
+pub fn dispatch_learn_cli(
+    cfg: ada.auto.AppConfig,
+    args: Vec<str>,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { ada.auto.AdaError } {
+    if !args.is_empty() && (args[0] == "-h" || args[0] == "--help") {
+        println_out("""
+Usage:
+  ada learn                                List queued learning items
+  ada learn list [--all]                   List learning queue
+  ada learn add <topic-or-url...> [--topic TAG] [--notes "..."]
+  ada learn done <id>                      Mark item studied
+  ada learn rm <id>                        Remove item
+  ada learn next [--dump-context] [--mark-studied]
+                                           Inspect or dump next queued item for deep-dive synthesis
+""")
+        return 0
+    }
+
+    let db = open_life_db(cfg.db_path())?
+    defer bsqlite.Database.close(move db)
+
+    if args.is_empty() || args[0] == "list" {
+        let all = args.contains("--all")
+        let items = db_list_learn(mut db, all, 50)?
+        if items.is_empty() {
+            println_out("Learning queue is empty. Add one with: ada learn add \"Agent skill sandboxing architectures\"")
+            return 0
+        }
+        for it in items {
+            let mark = if it.status == "studied" { "[x]" } else { "[ ]" }
+            let tag = if it.topic.is_empty() { "" } else { " [${it.topic}]" }
+            let link = if it.url.is_empty() { "" } else { " (${it.url})" }
+            println_out("  $mark #${pad_r(std.text.show(it.id), 4)} ${it.title}$tag$link")
+        }
+        return 0
+    }
+
+    if args[0] == "add" {
+        let topic: str = ""
+        let notes: str = ""
+        let words: Vec<str> = []
+        let i: u64 = 1
+        while i < args.len() {
+            if (args[i] == "--topic" || args[i] == "-t") && i + 1 < args.len() {
+                topic = args[i + 1].trim()
+                i += 2
+                continue
+            }
+            if (args[i] == "--notes" || args[i] == "-n") && i + 1 < args.len() {
+                notes = args[i + 1].trim()
+                i += 2
+                continue
+            }
+            words.push(args[i].clone())
+            i += 1
+        }
+        let raw = std.text.join(words, " ").trim()
+        if raw.is_empty() { fail .Config { message: "missing topic or URL" } }
+        let url = extract_first_url(raw)
+        let id = db_add_learn(mut db, raw, url, topic, notes)?
+        println_out("Queued learning item #$id: $raw")
+        return 0
+    }
+
+    if args[0] == "done" && args.len() >= 2 {
+        let id_opt: Option<u64> = try std.num.parse_u64(args[1])
+        let .Some(n) = id_opt else { fail .Config { message: "invalid learn id: ${args[1]}" } }
+        let u = db_mark_learn_studied(mut db, n.to_i64())?
+        println_out("Marked $u learning item(s) studied (#$n).")
+        return 0
+    }
+
+    if (args[0] == "rm" || args[0] == "delete") && args.len() >= 2 {
+        let id_opt: Option<u64> = try std.num.parse_u64(args[1])
+        let .Some(n) = id_opt else { fail .Config { message: "invalid learn id: ${args[1]}" } }
+        let d = db_delete_learn(mut db, n.to_i64())?
+        println_out("Removed $d learning item(s) (#$n).")
+        return 0
+    }
+
+    if args[0] == "next" {
+        let dump_ctx = args.contains("--dump-context")
+        let mark_studied = args.contains("--mark-studied")
+        let queued = db_list_learn(mut db, false, 1)?
+        if queued.is_empty() {
+            if dump_ctx {
+                println_out("Learning queue is currently empty. Choose ONE fresh, high-leverage technical topic aligned with Personal Context.")
+            } else {
+                println_out("Learning queue is empty — scheduled deep-dive will pick a topic from your Personal Context.")
+            }
+            return 0
+        }
+        let item = queued[0].clone()
+        let out = "Queued Learning Item #${item.id}:\nTitle: ${item.title}\n"
+        if !item.topic.is_empty() { out.push("Topic: ${item.topic}\n") }
+        if !item.url.is_empty() {
+            out.push("URL: ${item.url}\n")
+            if dump_ctx {
+                let page_text = fetch_url_excerpt(item.url)
+                if !page_text.is_empty() {
+                    out.push("\nSource Excerpt:\n$page_text\n")
+                }
+            }
+        }
+        if !item.notes.is_empty() { out.push("Notes: ${item.notes}\n") }
+        if mark_studied {
+            let _ = db_mark_learn_studied(mut db, item.id)?
+        }
+        println_out(out.trim())
+        return 0
+    }
+
+    fail .Config { message: "unknown learn command: ${args[0]}" }
+}
+
+priv fn fetch_url_excerpt(url: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let curl = ada.auto.find_in_path("curl") ?? ""
+    if curl.is_empty() { return "" }
+    let cmd = std.sys.command(curl)
+    std.sys.arg(mut cmd, "-fsSL")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "15")
+    std.sys.arg(mut cmd, "-A")
+    std.sys.arg(mut cmd, "ada-learn/0.1")
+    std.sys.arg(mut cmd, url)
+    let out = std.sys.Process.run_status(cmd) catch { _ => return "" }
+    let ok = match out.status { .Code { code } => code == 0, _ => false }
+    if !ok { return "" }
+    // Strip HTML tags cleanly & clip to ~4000 bytes.
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let in_tag: bool = false
+    for b in std.bytes.of_str(out.stdout) {
+        if buf.len() >= 8000 { break }
+        if b == '<' {
+            in_tag = true
+            buf.push_byte(' ')
+        } else if b == '>' {
+            in_tag = false
+        } else if !in_tag {
+            buf.push_byte(b)
+        }
+    }
+    let clean = ada.auto.collapse_ws(buf.to_str() ?? "")
+    ada.auto.clip_utf8(clean, 4000)
+}
+
+// ===========================================================================
+// `ada review` — Weekly Agency Mirror (Goals + Git Velocity + Workouts + Captures)
+// ===========================================================================
+
+pub fn collect_git_activity(days: u64) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let git = ada.auto.find_in_path("git") ?? ""
+    if git.is_empty() { return "(git not found)" }
+    let home = ada.auto.home_dir()
+    let roots: Vec<str> = [std.path.join(home, "Projects"), std.path.join(home, "Work")]
+    let sections: Vec<str> = []
+
+    for root in roots {
+        if !(std.sys.Fs.exists(root) ?? false) { continue }
+        let entries = std.sys.Fs.list(root) ?? []
+        for entry in entries {
+            let repo = std.path.join(root, entry.name)
+            let dotgit = std.path.join(repo, ".git")
+            if !(std.sys.Fs.exists(dotgit) ?? false) { continue }
+            let cmd = std.sys.command(git)
+            std.sys.arg(mut cmd, "-C")
+            std.sys.arg(mut cmd, repo)
+            std.sys.arg(mut cmd, "log")
+            std.sys.arg(mut cmd, "--since=$days days ago")
+            std.sys.arg(mut cmd, "--oneline")
+            std.sys.arg(mut cmd, "-n")
+            std.sys.arg(mut cmd, "15")
+            let out = std.sys.Process.run_status(cmd) catch { _ => continue }
+            let commits = out.stdout.trim()
+            if !commits.is_empty() {
+                let count = commits.lines().len()
+                sections.push("### ${entry.name} ($count commit(s) in last ${days}d)\n$commits")
+            }
+        }
+    }
+    if sections.is_empty() { return "(No git commits found in ~/Projects or ~/Work in the last ${days} days.)" }
+    std.text.join(sections, "\n\n")
+}
+
+pub fn build_weekly_review_context(
+    cfg: ada.auto.AppConfig,
+    days: u64,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ada.auto.AdaError } {
+    let db = open_life_db(cfg.db_path())?
+    defer bsqlite.Database.close(move db)
+
+    let out: str = "# Weekly Agency Evidence (Last $days Days)\n\n"
+
+    // 1. Active goals
+    let goals = db_list_goals(mut db, false)?
+    out.push("## Active Goals\n")
+    if goals.is_empty() {
+        out.push("- (No active goals logged in `ada goals` yet)\n")
+    } else {
+        for g in goals {
+            let tgt = if g.target.is_empty() { "" } else { " — target: ${g.target}" }
+            out.push("- [${g.area}] ${g.title}$tgt\n")
+        }
+    }
+
+    // 2. Workouts
+    let workouts = db_list_workouts(mut db, 30)?
+    let now_ts = std.sys.Clock.wall()
+    let cutoff_ns: i64 = now_ts.ns - (days.to_i64() * 86400 * 1_000_000_000)
+    let recent_w: Vec<WorkoutEntry> = []
+    let total_mins: i64 = 0
+    for w in move workouts {
+        if (try std.time.parse_rfc3339(w.logged_at)) is .Ok(ts) {
+            if ts.ns >= cutoff_ns {
+                total_mins += w.duration_min
+                recent_w.push(move w)
+            }
+        }
+    }
+    out.push("\n## Workouts Logged (${recent_w.len()} sessions, ${total_mins} min total)\n")
+    if recent_w.is_empty() {
+        out.push("- (No workouts logged in the last $days days)\n")
+    } else {
+        for w in recent_w {
+            out.push("- ${ada.auto.clip_utf8(w.logged_at, 10)}: ${w.activity} (${w.duration_min}m) ${w.notes}\n")
+        }
+    }
+
+    // 3. Captures & Errands
+    let open_caps = db_list_captures(mut db, false, 40)?
+    out.push("\n## Open Captures & Errands (${open_caps.len()})\n")
+    if open_caps.is_empty() {
+        out.push("- (None)\n")
+    } else {
+        for c in open_caps {
+            out.push("- #${c.id} [${c.kind}] (${ada.auto.clip_utf8(c.created_at, 10)}): ${c.text}\n")
+        }
+    }
+
+    // 4. Learning queue
+    let learn_q = db_list_learn(mut db, false, 15)?
+    out.push("\n## Learning Queue (${learn_q.len()} queued)\n")
+    if learn_q.is_empty() {
+        out.push("- (Empty)\n")
+    } else {
+        for l in learn_q {
+            out.push("- #${l.id}: ${l.title}\n")
+        }
+    }
+
+    // 5. Git commits across ~/Projects & ~/Work
+    out.push("\n## Git Commit Momentum (~/Projects & ~/Work)\n")
+    out.push(collect_git_activity(days))
+    out.push("\n")
+    out
+}
+
+pub fn dispatch_review_cli(
+    cfg: ada.auto.AppConfig,
+    args: Vec<str>,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { ada.auto.AdaError } {
+    let days: u64 = 7
+    let dump_ctx: bool = false
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--days" && i + 1 < args.len() {
+            let parsed: Option<u64> = try std.num.parse_u64(args[i + 1])
+            if parsed is .Some(d) && d > 0 { days = d }
+            i += 2
+            continue
+        }
+        if args[i] == "--dump-context" {
+            dump_ctx = true
+        }
+        i += 1
+    }
+
+    let ctx = build_weekly_review_context(cfg, days)?
+    if dump_ctx {
+        println_out(ctx)
+        return 0
+    }
+    println_out(ctx)
+    println_out("\nTip: Run `ada auto run weekly-agency-review --dry-run --print -v` to generate the full AI Weekly Agency Mirror.")
+    0
+}

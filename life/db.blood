@@ -1,0 +1,335 @@
+namespace ada.life
+
+pub fn open_life_db(db_path: str) -> bsqlite.Database needs { std.sys.Fs } fails { ada.auto.AdaError } {
+    let db = ada.auto.open_db(db_path)?
+    init_life_schema(mut db) catch {
+        e => {
+            bsqlite.Database.close(move db)
+            fail e
+        }
+    }
+    db
+}
+
+priv fn init_life_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { ada.auto.AdaError } {
+    let stmts: Vec<str> = [
+        """
+CREATE TABLE IF NOT EXISTS captures (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    text TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'note',
+    status TEXT NOT NULL DEFAULT 'open',
+    created_at TEXT NOT NULL,
+    done_at TEXT NOT NULL DEFAULT ''
+)
+""",
+        """
+CREATE TABLE IF NOT EXISTS goals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    area TEXT NOT NULL DEFAULT 'company',
+    target TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'active',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+)
+""",
+        """
+CREATE TABLE IF NOT EXISTS workouts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    activity TEXT NOT NULL,
+    duration_min INTEGER NOT NULL DEFAULT 0,
+    notes TEXT NOT NULL DEFAULT '',
+    logged_at TEXT NOT NULL
+)
+""",
+        """
+CREATE TABLE IF NOT EXISTS learning_queue (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    url TEXT NOT NULL DEFAULT '',
+    topic TEXT NOT NULL DEFAULT '',
+    notes TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'queued',
+    added_at TEXT NOT NULL,
+    studied_at TEXT NOT NULL DEFAULT ''
+)
+""",
+    ]
+    for sql in stmts {
+        let _ = db.exec(sql) catch {
+            _ => fail .Db { message: "failed initializing life SQLite schema" }
+        }
+    }
+}
+
+priv fn col_str(rs: bsqlite.RowSet, row: u64, col: u64) -> str {
+    if rs.cell(row, col) is .Some(v) { return v.as_str() ?? "" }
+    ""
+}
+
+priv fn col_i64(rs: bsqlite.RowSet, row: u64, col: u64) -> i64 {
+    if rs.cell(row, col) is .Some(v) { return v.as_i64() ?? 0 }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// Captures
+// ---------------------------------------------------------------------------
+
+pub fn db_add_capture(
+    mut db: bsqlite.Database,
+    text: str,
+    kind: str,
+) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { ada.auto.AdaError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(text),
+        bsqlite.OwnedVal.text(kind),
+        bsqlite.OwnedVal.text(ada.auto.utc_now_iso()),
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO captures (text, kind, status, created_at) VALUES (?, ?, 'open', ?)",
+        params.view_of(),
+    ) catch {
+        _ => fail .Db { message: "failed adding capture" }
+    }
+    db.last_insert_rowid()
+}
+
+pub fn db_list_captures(
+    mut db: bsqlite.Database,
+    include_done: bool,
+    limit: u64,
+) -> Vec<CaptureItem> needs { std.sys.Fs } fails { ada.auto.AdaError } {
+    let sql = if include_done {
+        "SELECT id, text, kind, status, created_at, done_at FROM captures ORDER BY id DESC LIMIT ?"
+    } else {
+        "SELECT id, text, kind, status, created_at, done_at FROM captures WHERE status = 'open' ORDER BY id DESC LIMIT ?"
+    }
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(limit.to_i64())]
+    let rs = db.query_params(sql, params.view_of()) catch {
+        _ => fail .Db { message: "failed listing captures" }
+    }
+    let out: Vec<CaptureItem> = []
+    for i in 0..rs.len() {
+        out.push(CaptureItem {
+            id: col_i64(rs, i, 0)
+            text: col_str(rs, i, 1)
+            kind: col_str(rs, i, 2)
+            status: col_str(rs, i, 3)
+            created_at: col_str(rs, i, 4)
+            done_at: col_str(rs, i, 5)
+        })
+    }
+    out
+}
+
+pub fn db_complete_capture(mut db: bsqlite.Database, id: i64) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { ada.auto.AdaError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(ada.auto.utc_now_iso()),
+        bsqlite.OwnedVal.Int(id),
+    ]
+    db.exec_params(
+        "UPDATE captures SET status = 'done', done_at = ? WHERE id = ?",
+        params.view_of(),
+    ) catch {
+        _ => fail .Db { message: "failed completing capture #$id" }
+    }
+}
+
+pub fn db_delete_capture(mut db: bsqlite.Database, id: i64) -> i64 needs { std.sys.Fs } fails { ada.auto.AdaError } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(id)]
+    db.exec_params("DELETE FROM captures WHERE id = ?", params.view_of()) catch {
+        _ => fail .Db { message: "failed deleting capture #$id" }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Goals
+// ---------------------------------------------------------------------------
+
+pub fn db_add_goal(
+    mut db: bsqlite.Database,
+    title: str,
+    area: str,
+    target: str,
+) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { ada.auto.AdaError } {
+    let now = ada.auto.utc_now_iso()
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(title),
+        bsqlite.OwnedVal.text(area),
+        bsqlite.OwnedVal.text(target),
+        bsqlite.OwnedVal.text(now),
+        bsqlite.OwnedVal.text(now),
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO goals (title, area, target, status, created_at, updated_at) VALUES (?, ?, ?, 'active', ?, ?)",
+        params.view_of(),
+    ) catch {
+        _ => fail .Db { message: "failed adding goal" }
+    }
+    db.last_insert_rowid()
+}
+
+pub fn db_list_goals(mut db: bsqlite.Database, include_all: bool) -> Vec<GoalItem> needs { std.sys.Fs } fails { ada.auto.AdaError } {
+    let sql = if include_all {
+        "SELECT id, title, area, target, status, created_at FROM goals ORDER BY status ASC, id ASC"
+    } else {
+        "SELECT id, title, area, target, status, created_at FROM goals WHERE status = 'active' ORDER BY id ASC"
+    }
+    let rs = db.query(sql) catch {
+        _ => fail .Db { message: "failed listing goals" }
+    }
+    let out: Vec<GoalItem> = []
+    for i in 0..rs.len() {
+        out.push(GoalItem {
+            id: col_i64(rs, i, 0)
+            title: col_str(rs, i, 1)
+            area: col_str(rs, i, 2)
+            target: col_str(rs, i, 3)
+            status: col_str(rs, i, 4)
+            created_at: col_str(rs, i, 5)
+        })
+    }
+    out
+}
+
+pub fn db_set_goal_status(mut db: bsqlite.Database, id: i64, status: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { ada.auto.AdaError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(status),
+        bsqlite.OwnedVal.text(ada.auto.utc_now_iso()),
+        bsqlite.OwnedVal.Int(id),
+    ]
+    db.exec_params(
+        "UPDATE goals SET status = ?, updated_at = ? WHERE id = ?",
+        params.view_of(),
+    ) catch {
+        _ => fail .Db { message: "failed updating goal #$id" }
+    }
+}
+
+pub fn db_delete_goal(mut db: bsqlite.Database, id: i64) -> i64 needs { std.sys.Fs } fails { ada.auto.AdaError } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(id)]
+    db.exec_params("DELETE FROM goals WHERE id = ?", params.view_of()) catch {
+        _ => fail .Db { message: "failed deleting goal #$id" }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Workouts
+// ---------------------------------------------------------------------------
+
+pub fn db_add_workout(
+    mut db: bsqlite.Database,
+    activity: str,
+    duration_min: i64,
+    notes: str,
+) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { ada.auto.AdaError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(activity),
+        bsqlite.OwnedVal.Int(duration_min),
+        bsqlite.OwnedVal.text(notes),
+        bsqlite.OwnedVal.text(ada.auto.utc_now_iso()),
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO workouts (activity, duration_min, notes, logged_at) VALUES (?, ?, ?, ?)",
+        params.view_of(),
+    ) catch {
+        _ => fail .Db { message: "failed logging workout" }
+    }
+    db.last_insert_rowid()
+}
+
+pub fn db_list_workouts(mut db: bsqlite.Database, limit: u64) -> Vec<WorkoutEntry> needs { std.sys.Fs } fails { ada.auto.AdaError } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(limit.to_i64())]
+    let rs = db.query_params(
+        "SELECT id, activity, duration_min, notes, logged_at FROM workouts ORDER BY id DESC LIMIT ?",
+        params.view_of(),
+    ) catch {
+        _ => fail .Db { message: "failed listing workouts" }
+    }
+    let out: Vec<WorkoutEntry> = []
+    for i in 0..rs.len() {
+        out.push(WorkoutEntry {
+            id: col_i64(rs, i, 0)
+            activity: col_str(rs, i, 1)
+            duration_min: col_i64(rs, i, 2)
+            notes: col_str(rs, i, 3)
+            logged_at: col_str(rs, i, 4)
+        })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Learning Queue
+// ---------------------------------------------------------------------------
+
+pub fn db_add_learn(
+    mut db: bsqlite.Database,
+    title: str,
+    url: str,
+    topic: str,
+    notes: str,
+) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { ada.auto.AdaError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(title),
+        bsqlite.OwnedVal.text(url),
+        bsqlite.OwnedVal.text(topic),
+        bsqlite.OwnedVal.text(notes),
+        bsqlite.OwnedVal.text(ada.auto.utc_now_iso()),
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO learning_queue (title, url, topic, notes, status, added_at) VALUES (?, ?, ?, ?, 'queued', ?)",
+        params.view_of(),
+    ) catch {
+        _ => fail .Db { message: "failed adding learning item" }
+    }
+    db.last_insert_rowid()
+}
+
+pub fn db_list_learn(mut db: bsqlite.Database, include_studied: bool, limit: u64) -> Vec<LearnItem> needs { std.sys.Fs } fails { ada.auto.AdaError } {
+    let sql = if include_studied {
+        "SELECT id, title, url, topic, notes, status, added_at, studied_at FROM learning_queue ORDER BY status ASC, id ASC LIMIT ?"
+    } else {
+        "SELECT id, title, url, topic, notes, status, added_at, studied_at FROM learning_queue WHERE status = 'queued' ORDER BY id ASC LIMIT ?"
+    }
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(limit.to_i64())]
+    let rs = db.query_params(sql, params.view_of()) catch {
+        _ => fail .Db { message: "failed listing learning queue" }
+    }
+    let out: Vec<LearnItem> = []
+    for i in 0..rs.len() {
+        out.push(LearnItem {
+            id: col_i64(rs, i, 0)
+            title: col_str(rs, i, 1)
+            url: col_str(rs, i, 2)
+            topic: col_str(rs, i, 3)
+            notes: col_str(rs, i, 4)
+            status: col_str(rs, i, 5)
+            added_at: col_str(rs, i, 6)
+            studied_at: col_str(rs, i, 7)
+        })
+    }
+    out
+}
+
+pub fn db_mark_learn_studied(mut db: bsqlite.Database, id: i64) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { ada.auto.AdaError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(ada.auto.utc_now_iso()),
+        bsqlite.OwnedVal.Int(id),
+    ]
+    db.exec_params(
+        "UPDATE learning_queue SET status = 'studied', studied_at = ? WHERE id = ?",
+        params.view_of(),
+    ) catch {
+        _ => fail .Db { message: "failed marking learning item #$id studied" }
+    }
+}
+
+pub fn db_delete_learn(mut db: bsqlite.Database, id: i64) -> i64 needs { std.sys.Fs } fails { ada.auto.AdaError } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(id)]
+    db.exec_params("DELETE FROM learning_queue WHERE id = ?", params.view_of()) catch {
+        _ => fail .Db { message: "failed deleting learning item #$id" }
+    }
+}

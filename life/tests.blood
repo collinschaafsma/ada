@@ -1,0 +1,41 @@
+namespace ada.life
+
+test "captures, goals, workouts, and learning queue SQLite lifecycle" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ada-life")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let db_path = std.path.join(tmp.path(), "ada.db")
+        let db = open_life_db(db_path)?
+        defer bsqlite.Database.close(move db)
+
+        // Capture kind inference + persistence
+        assert infer_capture_kind("order brake pads for dirt bike") == "health"
+        assert infer_capture_kind("order new coffee beans") == "errand"
+        assert infer_capture_kind("Orca skill sandboxing idea") == "bfs"
+        assert infer_capture_kind("read https://arxiv.org/abs/2612.41450") == "learn"
+
+        let cid = db_add_capture(mut db, "buy fork oil", "errand")?
+        assert db_list_captures(mut db, false, 10)?.len() == 1
+        let _ = db_complete_capture(mut db, cid)?
+        assert db_list_captures(mut db, false, 10)?.is_empty()
+
+        // Goals
+        let gid = db_add_goal(mut db, "Find PMF with Orca", "company", "Q2")?
+        assert db_list_goals(mut db, false)?.len() == 1
+        let _ = db_set_goal_status(mut db, gid, "done")?
+        assert db_list_goals(mut db, false)?.is_empty()
+
+        // Workouts
+        let wid = db_add_workout(mut db, "cycling", 65, "Zone 2 gravel")?
+        assert wid > 0
+        let ws = db_list_workouts(mut db, 5)?
+        assert ws.len() == 1 && ws[0].duration_min == 65
+
+        // Learning queue
+        let lid = db_add_learn(mut db, "Agent harness self-improvement", "https://arxiv.org/abs/2612.41450", "agents", "")?
+        assert db_list_learn(mut db, false, 10)?.len() == 1
+        let _ = db_mark_learn_studied(mut db, lid)?
+        assert db_list_learn(mut db, false, 10)?.is_empty()
+    }
+}

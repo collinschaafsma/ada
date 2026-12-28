@@ -1,0 +1,38 @@
+namespace ada.life
+
+pub struct CaptureItem {
+    pub id: i64
+    pub text: str
+    pub kind: str       // errand | bfs | health | learn | idea | note
+    pub status: str     // open | done
+    pub created_at: str
+    pub done_at: str = ""
+}
+
+pub struct GoalItem {
+    pub id: i64
+    pub title: str
+    pub area: str       // company | health | learning | personal
+    pub target: str = ""
+    pub status: str     // active | done | paused
+    pub created_at: str
+}
+
+pub struct WorkoutEntry {
+    pub id: i64
+    pub activity: str   // cycling | dirtbike | gym | run | other
+    pub duration_min: i64 = 0
+    pub notes: str = ""
+    pub logged_at: str
+}
+
+pub struct LearnItem {
+    pub id: i64
+    pub title: str
+    pub url: str = ""
+    pub topic: str = ""
+    pub notes: str = ""
+    pub status: str     // queued | studied
+    pub added_at: str
+    pub studied_at: str = ""
+}

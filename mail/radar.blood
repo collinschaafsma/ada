@@ -1,0 +1,159 @@
+namespace ada.mail
+
+pub struct BillingSender {
+    pub from_email: str
+    pub from_domain: str
+    pub count: i64
+    pub latest_date: str
+    pub sample_subjects: Vec<str> = []
+}
+
+/// Build compact open-loop + life-admin evidence from recent kept INBOX messages + open captures.
+pub fn build_radar_context(
+    cfg: ada.auto.AppConfig,
+    acc: MailAccountConfig,
+    _days: u64,
+) -> str needs { std.sys.Fs } fails { ada.auto.AdaError } {
+    let db = open_mail_db(cfg.db_path())?
+    defer bsqlite.Database.close(move db)
+
+    let msgs = mail_db_get_inbox_messages(mut db, acc.id, false, 80)?
+    let out: str = "# Open-Loop & Life-Admin Radar Input (Account: ${acc.id})\n\n"
+    out.push("## Recent Kept / Non-Archived Inbox Messages (${msgs.len()})\n")
+    for m in msgs {
+        // Skip Ada's own automated briefings.
+        if m.subject.starts_with("Ada ·") { continue }
+        let dt = ada.auto.clip_utf8(m.date_raw, 25)
+        out.push("- uid=${m.uid} | date=$dt | from=${m.from_raw} (${m.from_email}) | subject=${m.subject}\n")
+    }
+
+    // Also include open errands/captures from ada.life if table exists.
+    let life_db = ada.life.open_life_db(cfg.db_path())?
+    defer bsqlite.Database.close(move life_db)
+    let caps = ada.life.db_list_captures(mut life_db, false, 30)?
+    out.push("\n## Open Captured Errands & Notes (${caps.len()})\n")
+    if caps.is_empty() {
+        out.push("- (None)\n")
+    } else {
+        for c in caps {
+            out.push("- #${c.id} [${c.kind}] (${ada.auto.clip_utf8(c.created_at, 10)}): ${c.text}\n")
+        }
+    }
+    out
+}
+
+/// Scan all cached mail headers (inbox + archived) for recurring billing, receipts, and renewals.
+pub fn scan_billing_senders(
+    cfg: ada.auto.AppConfig,
+    acc: MailAccountConfig,
+) -> Vec<BillingSender> needs { std.sys.Fs } fails { ada.auto.AdaError } {
+    let db = open_mail_db(cfg.db_path())?
+    defer bsqlite.Database.close(move db)
+
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(acc.id)]
+    let rs = db.query_params(
+        """
+SELECT from_email, from_domain, COUNT(*) AS cnt, MAX(date_raw) AS latest_dt
+  FROM mail_messages
+ WHERE account_id = ?
+   AND (
+        LOWER(subject) LIKE '%invoice%'
+     OR LOWER(subject) LIKE '%receipt%'
+     OR LOWER(subject) LIKE '%statement%'
+     OR LOWER(subject) LIKE '%subscription%'
+     OR LOWER(subject) LIKE '%renewal%'
+     OR LOWER(subject) LIKE '%renewed%'
+     OR LOWER(subject) LIKE '%payment%'
+     OR LOWER(subject) LIKE '%billing%'
+     OR LOWER(subject) LIKE '%membership%'
+     OR LOWER(subject) LIKE '%auto-pay%'
+     OR LOWER(subject) LIKE '%charged%'
+     OR LOWER(from_email) LIKE '%billing%'
+     OR LOWER(from_email) LIKE '%invoice%'
+   )
+ GROUP BY from_email, from_domain
+ ORDER BY cnt DESC
+ LIMIT 60
+""",
+        params.view_of(),
+    ) catch {
+        _ => fail .Db { message: "failed querying billing senders" }
+    }
+
+    let out: Vec<BillingSender> = []
+    for i in 0..rs.len() {
+        let email = if rs.cell(i, 0) is .Some(v) { v.as_str() ?? "" } else { "" }
+        let dom = if rs.cell(i, 1) is .Some(v) { v.as_str() ?? "" } else { "" }
+        let cnt = if rs.cell(i, 2) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+        let latest = if rs.cell(i, 3) is .Some(v) { v.as_str() ?? "" } else { "" }
+        if email.is_empty() { continue }
+
+        let sp: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(acc.id),
+            bsqlite.OwnedVal.text(email),
+        ]
+        let srs = db.query_params(
+            """
+SELECT DISTINCT subject FROM mail_messages
+ WHERE account_id = ? AND from_email = ? AND subject != ''
+ ORDER BY uid DESC LIMIT 3
+""",
+            sp.view_of(),
+        ) catch {
+            _ => fail .Db { message: "failed querying billing sample subjects" }
+        }
+        let samples: Vec<str> = []
+        for j in 0..srs.len() {
+            if srs.cell(j, 0) is .Some(v) {
+                samples.push(ada.auto.clip_utf8(v.as_str() ?? "", 80))
+            }
+        }
+        out.push(BillingSender {
+            from_email: move email
+            from_domain: move dom
+            count: cnt
+            latest_date: ada.auto.clip_utf8(latest, 25)
+            sample_subjects: move samples
+        })
+    }
+    out
+}
+
+pub fn summarize_billing_with_agy(
+    cfg: ada.auto.AppConfig,
+    acc: MailAccountConfig,
+    senders: Vec<BillingSender>,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ada.auto.AdaError } {
+    let lines: Vec<str> = []
+    for s in senders {
+        let subs = std.text.join(s.sample_subjects, " | ")
+        lines.push("- ${s.from_email} (${s.count} msgs, latest: ${s.latest_date}): $subs")
+    }
+    let prompt = """
+You are Ada performing a personal Recurring Subscriptions & Billing Audit from email history.
+Group these billing/receipt/statement senders into a clean, scannable Markdown report:
+1. **Recurring Software / SaaS & Subscriptions** (cloud, AI tools, media, memberships)
+2. **Utilities, Insurance, Banking & Auto**
+3. **Failed Payments / Action Needed** (if any appear)
+4. **Worth Reviewing / Possible Cuts** (overlapping or idle-looking subscriptions)
+
+Keep it crisp and factual based only on the data below.
+
+Billing senders:
+${std.text.join(lines, "\n")}
+"""
+    let synthetic_job = ada.auto.JobConfig {
+        id: "mail-audit-${acc.id}"
+        name: "Subscription Audit"
+        path: mail_config_path(cfg)
+        agent: ada.auto.AgentConfig {
+            provider: "agy"
+            model: acc.model.clone()
+            effort: "medium"
+            timeout_seconds: 240
+            mode: "pipe"
+        }
+    }
+    let res = ada.auto.invoke_agent(cfg, synthetic_job, prompt)?
+    res.output
+}

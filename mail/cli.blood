@@ -28,6 +28,9 @@ Commands:
                                          List or manage per-account sender/domain rules
   log <account> [-n LIMIT]               Show recent triage audit log from SQLite
   undo <account> <action_id>             Restore an archived message back to INBOX
+  radar <account> [--days 14] [--dump-context]
+                                         Scan kept inbox + errands for open loops & deadlines
+  audit <account> [--ai]                 Audit recurring subscriptions, bills & renewals
   sync [--dry-run]                       Generate & enable 3-hour systemd --user timers
 """)
 }
@@ -54,6 +57,8 @@ pub fn dispatch_mail_cli(
         "rules" => cmd_mail_rules(cfg, rest)?
         "log" => cmd_mail_log(cfg, rest)?
         "undo" => cmd_mail_undo(cfg, rest)?
+        "radar" => cmd_mail_radar(cfg, rest)?
+        "audit" => cmd_mail_audit(cfg, rest)?
         "sync" => cmd_mail_sync(cfg, rest)?
         _ => {
             std.sys.Stdio.eprintln("Unknown command: ada mail $sub")
@@ -408,6 +413,65 @@ priv fn cmd_mail_undo(cfg: ada.auto.AppConfig, args: Vec<str>) -> u8 needs { std
     }
     mail_db_mark_action_undone(mut db, aid)?
     println_out("Restored #${act.id} (${act.from_email}: \"${act.subject}\") back to INBOX.")
+    0
+}
+
+priv fn cmd_mail_radar(cfg: ada.auto.AppConfig, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { ada.auto.AdaError } {
+    let account_id: str = "personal"
+    let days: u64 = 14
+    let dump_ctx: bool = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--days" && i + 1 < args.len() {
+            let parsed: Option<u64> = try std.num.parse_u64(args[i + 1])
+            if parsed is .Some(d) && d > 0 { days = d }
+            i += 2
+            continue
+        }
+        if a == "--dump-context" {
+            dump_ctx = true
+        } else if !a.starts_with("-") {
+            account_id = a.clone()
+        }
+        i += 1
+    }
+    let acc = load_mail_account(cfg, account_id)?
+    let ctx = build_radar_context(cfg, acc, days)?
+    println_out(ctx)
+    if !dump_ctx {
+        println_out("\nTip: Run `ada auto run life-admin-radar --dry-run --print -v` to synthesize open loops & upcoming deadlines with agy.")
+    }
+    0
+}
+
+priv fn cmd_mail_audit(cfg: ada.auto.AppConfig, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { ada.auto.AdaError } {
+    let account_id: str = "personal"
+    let use_ai: bool = false
+    for a in args {
+        if a == "--ai" {
+            use_ai = true
+        } else if !a.starts_with("-") {
+            account_id = a.clone()
+        }
+    }
+    let acc = load_mail_account(cfg, account_id)?
+    let senders = scan_billing_senders(cfg, acc)?
+    if senders.is_empty() {
+        println_out("No billing/subscription senders found in ada.db for '${acc.id}'. Run `ada mail scan ${acc.id}` first.")
+        return 0
+    }
+    if use_ai {
+        let report = summarize_billing_with_agy(cfg, acc, senders)?
+        println_out(report)
+        return 0
+    }
+    println_out("Recurring billing, receipt & subscription senders (${senders.len()}):")
+    for s in senders {
+        let sample = if s.sample_subjects.is_empty() { "" } else { " — \"${ada.auto.clip_utf8(s.sample_subjects[0], 50)}\"" }
+        println_out("  ${pad_right(std.text.show(s.count), 5)} ${pad_right(s.from_email, 38)}$sample")
+    }
+    println_out("\nTip: Run `ada mail audit ${acc.id} --ai` for an AI-grouped subscription & renewal audit.")
     0
 }
 

@@ -3,11 +3,12 @@ name: ada
 description: >-
   Run, manage, or extend Ada — a local personal AI assistant CLI (`~/.local/bin/ada`,
   written in Blood at `~/Projects/ada`). Activate on demand when the user asks to check or
-  summarize X.com ("what's new on X", "AI news from X", "run my X digest"), check AI research
-  and developments outside X ("what's new in AI", "AI research brief", "latest arXiv/HuggingFace
-  papers"), clean up or triage email ("clean up my personal inbox", "triage my inbox", "check
-  what Ada archived", "undo an archived email", "allow/block a sender"), inspect or run timed
-  automations, check Ada timers or logs, or add new modules/jobs to Ada.
+  summarize X.com ("what's new on X", "AI news from X"), check AI research outside X ("what's
+  new in AI", "AI research brief"), clean up or triage email ("clean up my personal inbox",
+  "check what Ada archived", "undo an archived email", "subscription audit", "open loops"),
+  capture quick thoughts/errands/workouts ("capture ...", "log a ride/workout", "show my goals",
+  "weekly review"), add or study items in the learning queue ("add to learning queue", "deep
+  dive"), open the Ada dashboard (`ada dash`), or add new modules/jobs to Ada.
 ---
 
 # Ada — Personal Assistant Runbook
@@ -21,6 +22,7 @@ Ada (`~/.local/bin/ada`) is a native Blood binary (`~/Projects/ada`) backed by S
 - **Installed binary**: `~/.local/bin/ada`
 - **Config**:
   - `~/.config/ada/config.toml` — shared SMTP, Chromium, and `agy` defaults
+  - `~/.config/ada/context.md` — private personal context injected into Ada briefings & reviews
   - `~/.config/ada/.env` — secrets (`chmod 600`; **never print or echo secrets**)
   - `~/.config/ada/mail.toml` — mail accounts (`personal`, and future `work`), VIPs, Dutch/TLD rules
   - `~/.config/ada/automations/jobs/*.toml` & `prompts/*.md` — scheduled automation jobs
@@ -96,7 +98,42 @@ Ada (`~/.local/bin/ada`) is a native Blood binary (`~/Projects/ada`) backed by S
   - Keep the user's own email address allowed so Ada never archives her own briefings.
   - Never auto-archive OTP / 2FA verification code senders.
 
-### 3. Timers, Status & Logs
+- **Open-Loop Radar & Subscriptions Audit**:
+  ```bash
+  ada mail radar personal                               # inspect open loops & errands context
+  ada auto run life-admin-radar --dry-run --print -v    # AI open-loop & upcoming deadlines brief
+  ada mail audit personal                               # fast billing/subscription sender list
+  ada mail audit personal --ai                          # AI-grouped recurring charges & renewals audit
+  ```
+
+### 3. Capture, Goals, Workouts, Learning & Weekly Agency Mirror
+```bash
+# Voice/CLI capture (auto-tags errand, bfs, health, learn, idea, note)
+ada cap "order brake pads for dirt bike"
+ada cap list
+ada cap done <id>
+
+# Goals & Workouts
+ada goals
+ada goals add "Ship v1 milestone" --area company --target "Q2"
+ada workout cycling 60 "Zone 2 gravel"
+ada workout list
+
+# Active Learning Queue & 5-Min Deep Dive
+ada learn add "https://arxiv.org/abs/..." --topic agents
+ada learn list
+ada auto run learning-deep-dive --dry-run --print -v
+
+# Weekly Agency Mirror (goals + git commits across ~/Work & ~/Projects + workouts + errands)
+ada review --days 7
+ada auto run weekly-agency-review --dry-run --print -v
+
+# Native Blood TUI Command Center
+ada dash          # interactive full-screen TUI (1-5 tabs, j/k, d=done, r=refresh, q=quit)
+ada dash --once   # single-frame snapshot
+```
+
+### 4. Timers, Status & Logs
 ```bash
 ada auto list
 ada auto status

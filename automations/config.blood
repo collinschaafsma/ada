@@ -66,6 +66,17 @@ pub fn AppConfig.prompts_dir(cfg: AppConfig) -> str {
     std.path.join(cfg.automations_config_dir(), "prompts")
 }
 
+pub fn AppConfig.context_path(cfg: AppConfig) -> str {
+    std.path.join(cfg.config_dir, "context.md")
+}
+
+pub fn load_personal_context(cfg: AppConfig) -> str needs { std.sys.Fs } {
+    let p = cfg.context_path()
+    if !(std.sys.Fs.exists(p) ?? false) { return "" }
+    let text = std.sys.Fs.read_text(p) ?? ""
+    clip_utf8(text.trim(), 3500)
+}
+
 pub struct FetchTarget {
     pub name: str = "Following"
     pub url: str = "https://x.com/home"
@@ -108,6 +119,7 @@ pub struct AgentConfig {
     pub workspace: str = ""
     pub sandbox: bool = true
     pub include_previous_digest: bool = true
+    pub include_context: bool = true
 }
 
 pub struct DeliverConfig {
@@ -498,6 +510,7 @@ pub fn load_job_file(path: str, dotenv: Map<str, str>) -> JobConfig needs { std.
         if at.get_str("workspace") is .Some(v) { agent.workspace = expand_tilde(expand_env_str(v, dotenv)) }
         if at.get_bool("sandbox") is .Some(v) { agent.sandbox = v }
         if at.get_bool("include_previous_digest") is .Some(v) { agent.include_previous_digest = v }
+        if at.get_bool("include_context") is .Some(v) { agent.include_context = v }
     }
 
     let deliver = DeliverConfig { types: ["email"] }
@@ -859,6 +872,187 @@ Omit any section that has nothing truly worth reading in today's batch.
 """
 }
 
+pub fn starter_context_md() -> str {
+    """
+# Personal Context (Private — stays in ~/.config/ada/context.md)
+
+Fill this in with your role, current projects, 90-day goals, learning interests, and personal priorities.
+Ada automatically injects this file into briefings and reviews so every recommendation is filtered through your lens.
+
+## Role & Current Focus
+- Role:
+- Key projects:
+
+## 90-Day Goals
+1.
+2.
+3.
+
+## Interests & Learning Focus
+-
+
+## Health & Personal Pillars
+-
+"""
+}
+
+pub fn starter_weekly_review_job_toml() -> str {
+    """
+id = "weekly-agency-review"
+name = "Weekly Agency Mirror"
+description = "Sunday evening review comparing stated goals against actual git momentum, workouts, captures, and learning"
+enabled = true
+
+schedule = [
+  "Sun *-*-* 18:00:00",
+]
+randomized_delay_sec = 120
+
+[fetch]
+type = "command"
+command = "ada review --dump-context --days 7"
+max_age_hours = 0
+max_items = 20
+
+[agent]
+mode = "pipe"
+effort = "medium"
+timeout_seconds = 300
+prompt_file = "prompts/weekly-agency-review.md"
+include_previous_digest = true
+include_context = true
+
+[deliver]
+type = ["email"]
+to = ""
+subject = "Ada · Weekly Agency Mirror — {{date}}"
+skip_if_empty = false
+notify_on_error = true
+"""
+}
+
+pub fn starter_weekly_review_prompt_md() -> str {
+    """
+You are Ada, my candid personal chief-of-staff and agency partner. Review the last 7 days of concrete evidence (my active goals, actual git commits across my repos, workouts logged, open/completed captures & errands, and learning activity) against my Personal Context.
+
+Write a sharp, honest, energizing Sunday evening review in clean Markdown (2-4 minute read).
+
+## Rules
+1. **Be honest, not sycophantic**: Call out drift directly (e.g., if a stated priority got zero commits or workouts dipped) — constructively and without guilt.
+2. **Ground every observation in evidence**: Reference exact repos, captures, errands, and workouts from the data.
+3. **Bias toward action**: End with 3 concrete, high-leverage moves for the upcoming week (one for company/technical execution, one for health/personal, one nagging errand/life-admin item to knock out).
+
+## Output Structure
+- **Reality Check (TL;DR)** — 3-4 bullets summarizing the week honestly.
+- **Company & Technical Momentum** — What actually shipped across git repos & BFS captures vs. stated goals.
+- **Health, Energy & Personal** — Workouts/rides logged and consistency check.
+- **Open Errands & Loose Ends** — Specific open captures/errands to close or intentionally drop.
+- **3 Moves for Next Week** — Crisp, concrete commitments for Monday morning.
+"""
+}
+
+pub fn starter_learning_job_toml() -> str {
+    """
+id = "learning-deep-dive"
+name = "5-Minute Deep Dive"
+description = "Three-times-weekly active learning briefing drawn from your Ada learning queue"
+enabled = true
+
+schedule = [
+  "Mon,Wed,Fri *-*-* 12:30:00",
+]
+randomized_delay_sec = 180
+
+[fetch]
+type = "command"
+command = "ada learn next --dump-context --mark-studied"
+max_age_hours = 0
+max_items = 5
+
+[agent]
+mode = "pipe"
+effort = "medium"
+timeout_seconds = 300
+prompt_file = "prompts/learning-deep-dive.md"
+include_previous_digest = true
+include_context = true
+
+[deliver]
+type = ["email"]
+to = ""
+subject = "Ada · 5-Minute Deep Dive — {{date}}"
+skip_if_empty = false
+notify_on_error = true
+"""
+}
+
+pub fn starter_learning_prompt_md() -> str {
+    """
+You are Ada, my technical tutor and research sparring partner. Turn the queued topic or article below into a dense, memorable **5-minute deep dive** tailored to my Personal Context.
+
+If the queue was empty, choose ONE high-leverage technical topic aligned with my current focus (agent architectures, skill sandboxing/discovery, research synthesis & evals, LLM inference, or systems programming) that we haven't covered recently.
+
+## Output Structure
+- **The Core Mental Model** — Explain the underlying idea with precision (skip textbook fluff).
+- **Key Trade-offs & Failure Modes** — Where this breaks in practice and what senior engineers get wrong.
+- **Direct Connection to Your Work** — Concrete ways this applies to my current projects/goals.
+- **2 Socratic Questions** — Thought-provoking questions worth mulling over on a ride or walk.
+- **One 15-Minute Experiment** — A tiny hands-on thing I could test or prototype to lock the concept in.
+"""
+}
+
+pub fn starter_life_radar_job_toml() -> str {
+    """
+id = "life-admin-radar"
+name = "Open-Loop & Life-Admin Radar"
+description = "Twice-weekly scan of kept emails for unanswered humans, upcoming dates/appointments, and urgent account notices"
+enabled = true
+
+schedule = [
+  "Mon,Thu *-*-* 08:15:00",
+]
+randomized_delay_sec = 180
+
+[fetch]
+type = "command"
+command = "ada mail radar personal --dump-context --days 14"
+max_age_hours = 0
+max_items = 20
+
+[agent]
+mode = "pipe"
+effort = "medium"
+timeout_seconds = 300
+prompt_file = "prompts/life-admin-radar.md"
+include_previous_digest = true
+include_context = true
+
+[deliver]
+type = ["email"]
+to = ""
+subject = "Ada · Open Loops & Life-Admin Radar — {{date}}"
+skip_if_empty = true
+notify_on_error = true
+"""
+}
+
+pub fn starter_life_radar_prompt_md() -> str {
+    """
+You are Ada, my personal chief-of-staff scanning recent non-archived emails plus my open captured errands so zero real humans or real-world deadlines slip through the cracks.
+
+## Rules
+1. Ignore marketing, newsletters, or generic receipts unless a payment failed or an action is required.
+2. Highlight real people who may be waiting on a reply, upcoming appointments/travel/school/vendor milestones, and billing/account alerts that need attention.
+3. Keep it crisp and actionable — if a section has nothing urgent, omit it.
+
+## Output Structure
+- **Waiting on Your Reply** — Real human threads that look unanswered or need follow-up.
+- **Upcoming Dates & Life Admin (Next 14 Days)** — Appointments, travel, deliveries, school/family events, bills/renewals due.
+- **Account / Billing Alerts** — Failed payments, security notices, expiring cards, or renewals to review.
+- **Open Captured Errands** — Remind me of any open errands currently sitting in `ada cap`.
+"""
+}
+
 pub fn init_config_dir(cfg: AppConfig, force: bool) -> Vec<str> needs { std.sys.Fs } fails { AdaError } {
     let dirs: Vec<str> = [
         cfg.config_dir.clone(),
@@ -880,10 +1074,17 @@ pub fn init_config_dir(cfg: AppConfig, force: bool) -> Vec<str> needs { std.sys.
     let files: Vec<(str, str)> = [
         (std.path.join(cfg.config_dir, "config.toml"), starter_config_toml()),
         (std.path.join(cfg.config_dir, ".env.example"), starter_env_example()),
+        (std.path.join(cfg.config_dir, "context.md"), starter_context_md()),
         (std.path.join(cfg.jobs_dir(), "x-ai-digest.toml"), starter_x_job_toml()),
         (std.path.join(cfg.prompts_dir(), "x-ai-digest.md"), starter_x_prompt_md()),
         (std.path.join(cfg.jobs_dir(), "ai-research-digest.toml"), starter_ai_research_job_toml()),
         (std.path.join(cfg.prompts_dir(), "ai-research-digest.md"), starter_ai_research_prompt_md()),
+        (std.path.join(cfg.jobs_dir(), "weekly-agency-review.toml"), starter_weekly_review_job_toml()),
+        (std.path.join(cfg.prompts_dir(), "weekly-agency-review.md"), starter_weekly_review_prompt_md()),
+        (std.path.join(cfg.jobs_dir(), "learning-deep-dive.toml"), starter_learning_job_toml()),
+        (std.path.join(cfg.prompts_dir(), "learning-deep-dive.md"), starter_learning_prompt_md()),
+        (std.path.join(cfg.jobs_dir(), "life-admin-radar.toml"), starter_life_radar_job_toml()),
+        (std.path.join(cfg.prompts_dir(), "life-admin-radar.md"), starter_life_radar_prompt_md()),
     ]
     for pair in files {
         let p = pair.0.clone()

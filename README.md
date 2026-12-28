@@ -4,7 +4,8 @@ Ada is a native, local-first personal assistant written in **[Blood](https://blo
 
 - Drives local Chromium directly over raw TCP + RFC 6455 WebSocket **Chrome DevTools Protocol (CDP)** to collect X.com timelines/lists into daily AI briefings
 - Pulls **AI Research & Engineering** developments outside X via a native multi-source fetcher (Hugging Face Daily Papers & Trending Models APIs, OpenAI/DeepMind/Google Research/Hugging Face/Anthropic blogs, Simon Willison/Raschka/Interconnects/Latent Space/Import AI/Lil'Log, HN AI stories >100 pts, and keyword-filtered arXiv)
-- Connects to **Gmail / IMAP** over OpenSSL TLS to scan, analyze, and silently archive inbox noise every 3 hours with a two-tier rules + LLM engine and 1-command undo
+- Connects to **Gmail / IMAP** over OpenSSL TLS to scan, analyze, and silently archive inbox noise every 3 hours with a two-tier rules + LLM engine, open-loop life-admin radar, subscription audit, and 1-command undo
+- Tracks **personal agency** locally in SQLite: voice/CLI captures (`ada cap`), goals (`ada goals`), workouts (`ada workout`), active learning queue & 3x/week deep dives (`ada learn`), Sunday Weekly Agency Mirror (`ada review`), and a native Blood TUI dashboard (`ada dash`)
 - Persists state, deduplication, sender rules, and audit logs in pure-Blood SQLite (`bsqlite`)
 - Orchestrates headless `agy -p` (plus `claude` / `codex`) and manages `systemd --user` timers
 
@@ -35,8 +36,16 @@ Ada is a native, local-first personal assistant written in **[Blood](https://blo
 │   ├── db.blood               # SQLite tables (`mail_messages`, `mail_rules`, `mail_actions`)
 │   ├── imap.blood             # Pure-Blood IMAPS client over OpenSSL TLS + RFC 2047 decoder
 │   ├── triage.blood           # Two-tier rules + `agy -p` JSON classifier & 5k backlog analyzer
+│   ├── radar.blood            # Open-loop life-admin radar & recurring subscriptions audit
 │   ├── cli.blood              # `ada mail ...` subcommands & 3-hour systemd timers
 │   └── tests.blood            # Mail unit & integration tests
+├── life/                      # Personal agency subsystem (`cap`, `goals`, `workout`, `learn`, `review`)
+│   ├── models.blood
+│   ├── db.blood               # SQLite tables (`captures`, `goals`, `workouts`, `learning_queue`)
+│   ├── cli.blood              # Voice/CLI capture, goals, workouts, learning & weekly git mirror
+│   └── tests.blood
+├── dash/
+│   └── tui.blood              # Native Blood raw-mode ANSI TUI dashboard (`ada dash`)
 └── skills/ada/SKILL.md        # Agent skill for running/extending Ada on demand
 ```
 

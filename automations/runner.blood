@@ -199,7 +199,8 @@ priv fn execute_locked(
         let now_local = std.time.local(now_ts) catch { _ => std.time.utc(now_ts) }
         let now_label = std.time.format_civil(now_local, "%Y-%m-%d %H:%M")
         let prev_digest = db_get_kv(mut db, job.id, "last_digest_summary")?
-        let full_prompt = build_full_prompt(instructions, job, items_used, prev_digest, now_label)
+        let personal_ctx = if job.agent.include_context { load_personal_context(cfg) } else { "" }
+        let full_prompt = build_full_prompt(instructions, job, items_used, prev_digest, personal_ctx, now_label)
 
         emit_log(
             opts.verbose,

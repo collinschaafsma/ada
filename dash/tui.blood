@@ -1,0 +1,366 @@
+namespace ada.dash
+
+const ESC: str = "\u{1b}"
+
+pub struct DashData {
+    pub goals: Vec<ada.life.GoalItem> = []
+    pub captures: Vec<ada.life.CaptureItem> = []
+    pub workouts: Vec<ada.life.WorkoutEntry> = []
+    pub learn: Vec<ada.life.LearnItem> = []
+    pub runs: Vec<ada.auto.RunRecord> = []
+    pub mail_actions: Vec<ada.mail.MailActionRecord> = []
+    pub inbox_count: i64 = 0
+    pub unique_senders: i64 = 0
+    pub rules_count: u64 = 0
+    pub timers: Vec<str> = []
+}
+
+priv fn load_dash_data(cfg: ada.auto.AppConfig) -> DashData needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ada.auto.AdaError } {
+    let ldb = ada.life.open_life_db(cfg.db_path())?
+    defer bsqlite.Database.close(move ldb)
+    let goals = ada.life.db_list_goals(mut ldb, false)?
+    let captures = ada.life.db_list_captures(mut ldb, false, 30)?
+    let workouts = ada.life.db_list_workouts(mut ldb, 15)?
+    let learn = ada.life.db_list_learn(mut ldb, false, 30)?
+    let runs = ada.auto.db_get_recent_runs(mut ldb, .None, 12)?
+
+    let mdb = ada.mail.open_mail_db(cfg.db_path())?
+    defer bsqlite.Database.close(move mdb)
+    let (inbox_count, unique_senders) = ada.mail.mail_db_count_inbox(mut mdb, "personal") ?? (0, 0)
+    let rules = ada.mail.mail_db_list_rules(mut mdb, "personal") ?? []
+    let mail_actions = ada.mail.mail_db_recent_actions(mut mdb, "personal", 12) ?? []
+
+    let timers: Vec<str> = []
+    let tmap = ada.auto.get_timer_statuses()
+    tmap.for_each { k, v =>
+        timers.push("$k  ${ada.auto.clip_utf8(v, 54)}")
+    }
+    timers.sort()
+
+    DashData {
+        goals: move goals
+        captures: move captures
+        workouts: move workouts
+        learn: move learn
+        runs: move runs
+        mail_actions: move mail_actions
+        inbox_count
+        unique_senders
+        rules_count: rules.len()
+        timers: move timers
+    }
+}
+
+priv fn c_reset() -> str { "${ESC}[0m" }
+priv fn c_bold() -> str { "${ESC}[1m" }
+priv fn c_dim() -> str { "${ESC}[2m" }
+priv fn c_cyan() -> str { "${ESC}[38;5;81m" }
+priv fn c_green() -> str { "${ESC}[38;5;114m" }
+priv fn c_amber() -> str { "${ESC}[38;5;221m" }
+priv fn c_slate() -> str { "${ESC}[38;5;244m" }
+priv fn c_inv() -> str { "${ESC}[7m" }
+
+priv fn repeat_str(s: str, n: u64) -> str {
+    let out: str = ""
+    for _i in 0..n { out.push(s) }
+    out
+}
+
+priv fn box_header(title: str, width: u64) -> str {
+    let inner = if width > 4 { width - 4 } else { 20 }
+    let t = ada.auto.clip_utf8(title, inner)
+    let fill = if inner > t.len() + 1 { inner - t.len() - 1 } else { 1 }
+    "${c_slate()}╭─ ${c_bold()}${c_cyan()}$t${c_reset()}${c_slate()} ${repeat_str("─", fill)}╮${c_reset()}"
+}
+
+priv fn box_footer(width: u64) -> str {
+    let inner = if width > 2 { width - 2 } else { 20 }
+    "${c_slate()}╰${repeat_str("─", inner)}╯${c_reset()}"
+}
+
+priv fn render_tab_bar(active_tab: u64) -> str {
+    let tabs: Vec<str> = [
+        "1:Overview",
+        "2:Captures",
+        "3:Goals & Health",
+        "4:Learning",
+        "5:Mail & Jobs",
+    ]
+    let out: str = " "
+    for i in 0..tabs.len() {
+        if i == active_tab {
+            out.push("${c_inv()}${c_bold()} ${tabs[i]} ${c_reset()} ")
+        } else {
+            out.push("${c_slate()} ${tabs[i]} ${c_reset()} ")
+        }
+    }
+    out
+}
+
+pub fn render_dashboard(
+    data: DashData,
+    active_tab: u64,
+    selected: u64,
+    width: u64,
+    interactive: bool,
+    status_msg: str,
+) -> str {
+    let w = if width < 64 { 64 } else if width > 110 { 110 } else { width }
+    let out: str = ""
+
+    out.push("${c_bold()}${c_cyan()}  ADA${c_reset()} ${c_slate()}· Personal Agency Command Center${c_reset()}\n")
+    if interactive {
+        out.push("${render_tab_bar(active_tab)}\n\n")
+    } else {
+        out.push("\n")
+    }
+
+    if active_tab == 0 {
+        // Overview tab
+        out.push("${box_header("Active Goals (${data.goals.len()})", w)}\n")
+        if data.goals.is_empty() {
+            out.push("  ${c_dim()}No active goals yet. Run: ada goals add \"...\" --area company${c_reset()}\n")
+        } else {
+            let show = if data.goals.len() < 5 { data.goals.len() } else { 5 }
+            for i in 0..show {
+                let g = data.goals[i]
+                let tgt = if g.target.is_empty() { "" } else { " ${c_dim()}(${g.target})${c_reset()}" }
+                out.push("  ${c_green()}●${c_reset()} ${c_amber()}[${g.area}]${c_reset()} ${g.title}$tgt\n")
+            }
+        }
+        out.push("${box_footer(w)}\n\n")
+
+        out.push("${box_header("Open Captures & Errands (${data.captures.len()})", w)}\n")
+        if data.captures.is_empty() {
+            out.push("  ${c_dim()}All clear! Capture anytime: ada cap \"...\"${c_reset()}\n")
+        } else {
+            let show = if data.captures.len() < 6 { data.captures.len() } else { 6 }
+            for i in 0..show {
+                let c = data.captures[i]
+                out.push("  ${c_slate()}#${c.id}${c_reset()} ${c_cyan()}[${c.kind}]${c_reset()} ${ada.auto.clip_utf8(c.text, w - 18)}\n")
+            }
+        }
+        out.push("${box_footer(w)}\n\n")
+
+        out.push("${box_header("Health, Learning & Automations", w)}\n")
+        out.push("  ${c_bold()}Workouts:${c_reset()}  ${data.workouts.len()} logged")
+        if !data.workouts.is_empty() {
+            let lw = data.workouts[0]
+            out.push("  ${c_dim()}(latest: ${ada.auto.clip_utf8(lw.logged_at, 10)} ${lw.activity} ${lw.duration_min}m)${c_reset()}")
+        }
+        out.push("\n")
+        out.push("  ${c_bold()}Learning:${c_reset()}  ${data.learn.len()} queued")
+        if !data.learn.is_empty() {
+            out.push("  ${c_dim()}(next: ${ada.auto.clip_utf8(data.learn[0].title, 48)})${c_reset()}")
+        }
+        out.push("\n")
+        out.push("  ${c_bold()}Inbox:${c_reset()}     ${data.inbox_count} in INBOX (${data.unique_senders} senders, ${data.rules_count} learned rules)\n")
+        out.push("  ${c_bold()}Timers:${c_reset()}    ${data.timers.len()} active systemd timers\n")
+        for t in data.timers {
+            out.push("    ${c_green()}✓${c_reset()} ${ada.auto.clip_utf8(t, w - 8)}\n")
+        }
+        out.push("${box_footer(w)}\n")
+    } else if active_tab == 1 {
+        // Captures tab (supports `d` to mark selected capture done!)
+        out.push("${box_header("Open Captures & Errands (${data.captures.len()}) — [j/k] select, [d] mark done", w)}\n")
+        if data.captures.is_empty() {
+            out.push("  ${c_dim()}No open captures.${c_reset()}\n")
+        } else {
+            for i in 0..data.captures.len() {
+                let c = data.captures[i]
+                let prefix = if i == selected { "${c_inv()} > " } else { "   " }
+                let suffix = if i == selected { "${c_reset()}" } else { "" }
+                out.push("$prefix#${c.id} [${c.kind}] ${ada.auto.clip_utf8(c.text, w - 22)}$suffix\n")
+            }
+        }
+        out.push("${box_footer(w)}\n")
+    } else if active_tab == 2 {
+        // Goals & Health tab
+        out.push("${box_header("Active Goals (${data.goals.len()})", w)}\n")
+        if data.goals.is_empty() {
+            out.push("  ${c_dim()}No active goals yet.${c_reset()}\n")
+        } else {
+            for g in data.goals {
+                let tgt = if g.target.is_empty() { "" } else { " — ${g.target}" }
+                out.push("  ${c_green()}●${c_reset()} #${g.id} ${c_amber()}[${g.area}]${c_reset()} ${g.title}$tgt\n")
+            }
+        }
+        out.push("${box_footer(w)}\n\n")
+
+        out.push("${box_header("Recent Workouts (${data.workouts.len()})", w)}\n")
+        if data.workouts.is_empty() {
+            out.push("  ${c_dim()}Log a workout with: ada workout cycling 60 \"Zone 2\"${c_reset()}\n")
+        } else {
+            for wk in data.workouts {
+                out.push("  ${c_cyan()}${ada.auto.clip_utf8(wk.logged_at, 10)}${c_reset()}  ${wk.activity} (${wk.duration_min}m)  ${wk.notes}\n")
+            }
+        }
+        out.push("${box_footer(w)}\n")
+    } else if active_tab == 3 {
+        // Learning tab (supports `d` to mark studied!)
+        out.push("${box_header("Learning Queue (${data.learn.len()}) — [j/k] select, [d] mark studied", w)}\n")
+        if data.learn.is_empty() {
+            out.push("  ${c_dim()}Queue is empty. Add with: ada learn add \"...\"${c_reset()}\n")
+        } else {
+            for i in 0..data.learn.len() {
+                let it = data.learn[i]
+                let prefix = if i == selected { "${c_inv()} > " } else { "   " }
+                let suffix = if i == selected { "${c_reset()}" } else { "" }
+                out.push("$prefix#${it.id} ${ada.auto.clip_utf8(it.title, w - 16)}$suffix\n")
+            }
+        }
+        out.push("${box_footer(w)}\n")
+    } else {
+        // Mail & Jobs tab
+        out.push("${box_header("Recent Automation Runs", w)}\n")
+        if data.runs.is_empty() {
+            out.push("  ${c_dim()}No automation runs yet.${c_reset()}\n")
+        } else {
+            for r in data.runs {
+                let when = ada.auto.clip_utf8(r.started_at.replace("T", " "), 16)
+                out.push("  #${r.id} [${r.job_id}] ${r.status} $when (new=${r.items_new}, used=${r.items_used})\n")
+            }
+        }
+        out.push("${box_footer(w)}\n\n")
+
+        out.push("${box_header("Recent Mail Triage Actions", w)}\n")
+        if data.mail_actions.is_empty() {
+            out.push("  ${c_dim()}No mail actions logged yet.${c_reset()}\n")
+        } else {
+            for a in data.mail_actions {
+                out.push("  #${a.id} ${a.action} [${a.category}] ${ada.auto.clip_utf8(a.from_email, 26)} ${ada.auto.clip_utf8(a.subject, 34)}\n")
+            }
+        }
+        out.push("${box_footer(w)}\n")
+    }
+
+    if !status_msg.is_empty() {
+        out.push("\n  ${c_green()}$status_msg${c_reset()}\n")
+    }
+    if interactive {
+        out.push("\n${c_slate()}  [1-5 / Tab] switch tab   [j/k] move   [d] mark done   [r] refresh   [q] quit${c_reset()}\n")
+    }
+    out
+}
+
+pub fn dispatch_dash_cli(
+    cfg: ada.auto.AppConfig,
+    args: Vec<str>,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Tty } fails { ada.auto.AdaError } {
+    let once = args.contains("--once") || !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1)
+
+    let data = load_dash_data(cfg)?
+    if once {
+        let frame = render_dashboard(data, 0, 0, 88, false, "")
+        let _ = try std.sys.Stdio.write_out(std.bytes.of_str(frame).view_of())
+        return 0
+    }
+
+    // Open /dev/tty for clean raw mode & window size without Libc FFI.
+    let tty_fd = std.sys.Fs.open("/dev/tty", .ReadWrite) catch {
+        _ => {
+            let frame = render_dashboard(data, 0, 0, 88, false, "")
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str(frame).view_of())
+            return 0
+        }
+    }
+    defer std.sys.Fs.close_quiet(move tty_fd)
+
+    let saved_mode = std.sys.Tty.raw_mode(tty_fd) catch {
+        _ => {
+            let frame = render_dashboard(data, 0, 0, 88, false, "")
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str(frame).view_of())
+            return 0
+        }
+    }
+    defer {
+        let _ = try std.sys.Tty.restore(tty_fd, saved_mode)
+        let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${ESC}[?25h${ESC}[?1049l").view_of())
+    }
+
+    // Enter alternate screen & hide cursor.
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${ESC}[?1049h${ESC}[?25l").view_of())
+
+    let tab: u64 = 0
+    let sel: u64 = 0
+    let status_msg: str = ""
+    let key_buf = std.bytes.Bytes.with_capacity(16)
+
+    loop {
+        let cols: u64 = match (try std.sys.Tty.winsize(tty_fd)) {
+            .Ok(ws) if ws.cols > 20 => ws.cols.to_u64()
+            _ => 92
+        }
+        let body = render_dashboard(data, tab, sel, cols, true, status_msg)
+        // Clear screen & home cursor, convert \n -> \r\n for raw mode rendering.
+        let screen = "${ESC}[2J${ESC}[H${body.replace("\n", "\r\n")}"
+        let _ = try std.sys.Stdio.write_out(std.bytes.of_str(screen).view_of())
+
+        key_buf.clear()
+        let n = std.sys.Stdio.read_in_max(mut key_buf, 8) catch { _ => break }
+        if n == 0 { break }
+        let b0 = key_buf.view_of()[0]
+        status_msg = ""
+
+        if b0 == 'q' || b0 == 3 || b0 == 27 {
+            // Quit on q, Ctrl-C, or bare Esc (ignore arrow escape sequences len >= 3).
+            if b0 != 27 || n == 1 { break }
+            if n >= 3 && key_buf.view_of()[1] == '[' {
+                let code = key_buf.view_of()[2]
+                if code == 'B' {
+                    sel += 1
+                } else if code == 'A' && sel > 0 {
+                    sel -= 1
+                }
+            }
+        } else if b0 == '1' { tab = 0; sel = 0 }
+        else if b0 == '2' { tab = 1; sel = 0 }
+        else if b0 == '3' { tab = 2; sel = 0 }
+        else if b0 == '4' { tab = 3; sel = 0 }
+        else if b0 == '5' { tab = 4; sel = 0 }
+        else if b0 == '\t' { tab = (tab + 1) % 5; sel = 0 }
+        else if b0 == 'j' { sel += 1 }
+        else if b0 == 'k' && sel > 0 { sel -= 1 }
+        else if b0 == 'r' {
+            data = load_dash_data(cfg)?
+            status_msg = "Refreshed."
+        } else if b0 == 'd' {
+            if tab == 1 && sel < data.captures.len() {
+                let cid = data.captures[sel].id
+                let ldb = ada.life.open_life_db(cfg.db_path())?
+                let _ = ada.life.db_complete_capture(mut ldb, cid) catch {
+                    e => {
+                        bsqlite.Database.close(move ldb)
+                        fail e
+                    }
+                }
+                bsqlite.Database.close(move ldb)
+                data = load_dash_data(cfg)?
+                if sel > 0 && sel >= data.captures.len() { sel = data.captures.len() - 1 }
+                status_msg = "Marked capture #$cid done."
+            } else if tab == 3 && sel < data.learn.len() {
+                let lid = data.learn[sel].id
+                let ldb = ada.life.open_life_db(cfg.db_path())?
+                let _ = ada.life.db_mark_learn_studied(mut ldb, lid) catch {
+                    e => {
+                        bsqlite.Database.close(move ldb)
+                        fail e
+                    }
+                }
+                bsqlite.Database.close(move ldb)
+                data = load_dash_data(cfg)?
+                if sel > 0 && sel >= data.learn.len() { sel = data.learn.len() - 1 }
+                status_msg = "Marked learning #$lid studied."
+            }
+        }
+
+        // Clamp selection index.
+        let max_len = if tab == 1 { data.captures.len() } else if tab == 3 { data.learn.len() } else { 0 }
+        if max_len == 0 {
+            sel = 0
+        } else if sel >= max_len {
+            sel = max_len - 1
+        }
+    }
+    0
+}

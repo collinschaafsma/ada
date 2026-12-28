@@ -16,12 +16,18 @@ Commands:
   init [--force]            Initialize ~/.config/ada, starter jobs, and SQLite DB
   test-email [--to ADDR]    Send a test email via configured SMTP
   auto <subcommand>         Manage timed automations (`ada auto --help`)
-  mail <subcommand>         Manage inbox triage & cleanup (`ada mail --help`)
+  mail <subcommand>         Manage inbox triage, radar & audits (`ada mail --help`)
+  cap [text...|list|done]   Quick voice/CLI capture into SQLite (`ada cap --help`)
+  goals [add|list|done]     Track active company/health/learning goals
+  workout [act mins notes]  Log cycling, dirtbike, or gym workouts
+  learn [add|list|next]     Manage active learning queue & 5-min deep dives
+  review [--days 7]         Weekly Agency Mirror evidence (goals + git + workouts)
+  dash [--once]             Native Blood TUI personal command center
   --version                 Show Ada version
 """)
 }
 
-priv fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { ada.auto.AdaError } {
+priv fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Tty } fails { ada.auto.AdaError } {
     let config_dir_opt: Option<str> = .None
     let data_dir_opt: Option<str> = .None
     let pos: Vec<str> = []
@@ -91,6 +97,12 @@ priv fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.s
         "test-email" => ada.auto.cmd_test_email(cfg, rest)?
         "auto" => ada.auto.dispatch_auto_cli(cfg, rest)?
         "mail" => ada.mail.dispatch_mail_cli(cfg, rest)?
+        "cap" | "capture" => ada.life.dispatch_cap_cli(cfg, rest)?
+        "goals" | "goal" => ada.life.dispatch_goals_cli(cfg, rest)?
+        "workout" | "workouts" => ada.life.dispatch_workout_cli(cfg, rest)?
+        "learn" => ada.life.dispatch_learn_cli(cfg, rest)?
+        "review" => ada.life.dispatch_review_cli(cfg, rest)?
+        "dash" | "dashboard" => ada.dash.dispatch_dash_cli(cfg, rest)?
         _ => {
             std.sys.Stdio.eprintln("Unknown command: ada $cmd")
             print_usage()
@@ -99,7 +111,7 @@ priv fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.s
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Tty } {
     let args = std.os.args()
     run_cli(args) catch {
         err => {

@@ -62,9 +62,14 @@ pub fn build_full_prompt(
     job: JobConfig,
     items: Vec<FetchedItem>,
     previous_digest: Option<str>,
+    personal_context: str,
     now_label: str,
 ) -> str {
     let sections: Vec<str> = [instructions.trim()]
+
+    if job.agent.include_context && !personal_context.trim().is_empty() {
+        sections.push("## Personal Context (filter & tailor everything through this lens)\n${personal_context.trim()}")
+    }
 
     if !now_label.is_empty() {
         sections.push("## Run Context\nJob: ${job.name}\nCurrent local time: $now_label")
