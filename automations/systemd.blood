@@ -1,0 +1,244 @@
+namespace ada.auto
+
+const MANAGED_MARKER: str = "# Managed by ada (ada auto sync)"
+
+pub struct SyncReport {
+    pub written: Vec<str> = []
+    pub enabled: Vec<str> = []
+    pub disabled: Vec<str> = []
+    pub removed: Vec<str> = []
+    pub systemctl_applied: bool = false
+    pub warnings: Vec<str> = []
+}
+
+pub fn unit_prefix(job_id: str) -> str {
+    "ada-$job_id"
+}
+
+pub fn default_systemd_user_dir() -> str needs { std.sys.Env } {
+    std.path.join(home_dir(), ".config/systemd/user")
+}
+
+priv fn resolve_ada_binary() -> str needs { std.sys.Env, std.sys.Fs } {
+    let local_bin = std.path.join(home_dir(), ".local/bin/ada")
+    if (std.sys.Fs.exists(local_bin) ?? false) {
+        return local_bin
+    }
+    find_in_path("ada") ?? local_bin
+}
+
+priv fn build_runtime_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    let entries: Vec<str> = [
+        std.path.join(home_dir(), ".local/bin"),
+        std.path.join(home_dir(), ".blood/bin"),
+        std.path.join(home_dir(), ".gemini/antigravity-cli/bin"),
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+    ]
+    let bins: Vec<str> = ["agy", "chromium", "curl", "notify-send"]
+    for b in bins {
+        if find_in_path(b) is .Some(full) {
+            if (try std.path.parent(full)) is .Ok(dir) {
+                if !entries.contains(dir) {
+                    entries.push(move dir)
+                }
+            }
+        }
+    }
+    std.text.join(entries, ":")
+}
+
+pub fn render_service_unit(cfg: AppConfig, job: JobConfig) -> str needs { std.sys.Env, std.sys.Fs } {
+    let ada_bin = resolve_ada_binary()
+    let runtime_path = build_runtime_path()
+    let home = home_dir()
+    """
+$MANAGED_MARKER
+[Unit]
+Description=Ada automation job: ${job.name} (${job.id})
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=$ada_bin auto run ${job.id}
+Environment=PATH=$runtime_path
+Environment=ADA_CONFIG_DIR=${cfg.config_dir}
+Environment=ADA_DATA_DIR=${cfg.data_dir}
+WorkingDirectory=$home
+TimeoutStartSec=900
+"""
+}
+
+pub fn render_timer_unit(job: JobConfig) -> str {
+    let cal_lines: Vec<str> = []
+    for expr in job.schedule {
+        cal_lines.push("OnCalendar=$expr")
+    }
+    let cal_block = std.text.join(cal_lines, "\n")
+    let delay = job.randomized_delay_sec
+    let unit_name = "${unit_prefix(job.id)}.service"
+    """
+$MANAGED_MARKER
+[Unit]
+Description=Schedule for Ada automation job: ${job.name} (${job.id})
+
+[Timer]
+$cal_block
+Persistent=true
+RandomizedDelaySec=$delay
+Unit=$unit_name
+
+[Install]
+WantedBy=timers.target
+"""
+}
+
+priv fn is_managed_unit(path: str) -> bool needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) ?? ""
+    let lines = text.lines()
+    if lines.is_empty() { return false }
+    lines[0].trim() == MANAGED_MARKER
+}
+
+priv fn run_systemctl(args: Vec<str>) -> (bool, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let bin = find_in_path("systemctl") ?? ""
+    if bin.is_empty() { return (false, "systemctl not found in PATH") }
+    let cmd = std.sys.command(bin)
+    std.sys.arg(mut cmd, "--user")
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    let out = std.sys.Process.run_status(cmd) catch {
+        _ => return (false, "failed invoking systemctl")
+    }
+    let ok = match out.status { .Code { code } => code == 0, _ => false }
+    let msg = if !out.stderr.trim().is_empty() { out.stderr.trim() } else { out.stdout.trim() }
+    (ok, move msg)
+}
+
+pub fn sync_systemd_timers(
+    cfg: AppConfig,
+    jobs: Vec<JobConfig>,
+    systemd_dir_opt: Option<str>,
+    dry_run: bool,
+    apply_systemctl: bool,
+) -> SyncReport needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { AdaError } {
+    let target_dir = match systemd_dir_opt {
+        .Some(d) => expand_tilde(d)
+        .None => default_systemd_user_dir()
+    }
+    let report = SyncReport {}
+    let desired: Set<str> = Set.new()
+
+    if !dry_run {
+        std.sys.Fs.make_dir_all(target_dir) catch {
+            _ => fail .Io { message: "failed creating systemd user dir $target_dir" }
+        }
+    }
+
+    for job in jobs {
+        if job.schedule.is_empty() { continue }
+        let prefix = unit_prefix(job.id)
+        let _ = desired.insert(prefix.clone())
+
+        let svc_path = std.path.join(target_dir, "$prefix.service")
+        let tmr_path = std.path.join(target_dir, "$prefix.timer")
+        let svc_text = render_service_unit(cfg, job)
+        let tmr_text = render_timer_unit(job)
+
+        if !dry_run {
+            std.sys.write_text(svc_path, svc_text) catch {
+                _ => fail .Io { message: "failed writing $svc_path" }
+            }
+            std.sys.write_text(tmr_path, tmr_text) catch {
+                _ => fail .Io { message: "failed writing $tmr_path" }
+            }
+        }
+        report.written.push("$prefix.timer")
+        if job.enabled {
+            report.enabled.push("$prefix.timer")
+        } else {
+            report.disabled.push("$prefix.timer")
+        }
+    }
+
+    // Remove stale Ada-managed units without touching unmanaged units.
+    if (std.sys.Fs.exists(target_dir) ?? false) {
+        let entries = std.sys.Fs.list(target_dir) ?? []
+        for entry in entries {
+            let name = entry.name.clone()
+            if !name.starts_with("ada-") { continue }
+            let is_timer = name.ends_with(".timer")
+            let is_service = name.ends_with(".service")
+            if !is_timer && !is_service { continue }
+            let stem_len = if is_timer { name.len() - 6 } else { name.len() - 8 }
+            let stem_v: view str = name[0..stem_len]
+            let stem = stem_v.to_owned()
+            let full = std.path.join(target_dir, name)
+            if !is_managed_unit(full) { continue }
+            if !desired.contains(stem) {
+                if !dry_run {
+                    if is_timer && apply_systemctl {
+                        let _ = run_systemctl(["disable", "--now", name.clone()])
+                    }
+                    let _ = try std.sys.Fs.remove(full)
+                }
+                report.removed.push(move name)
+            }
+        }
+    }
+
+    if !dry_run && apply_systemctl {
+        let (ok, msg) = run_systemctl(["daemon-reload"])
+        if !ok {
+            report.warnings.push("Unit files written, but `systemctl --user daemon-reload` failed: $msg")
+        } else {
+            report.systemctl_applied = true
+            for t in report.enabled {
+                let (ok_en, msg_en) = run_systemctl(["enable", "--now", t.clone()])
+                if !ok_en { report.warnings.push("Failed enabling $t: $msg_en") }
+            }
+            for t in report.disabled {
+                let (ok_dis, msg_dis) = run_systemctl(["disable", "--now", t.clone()])
+                if !ok_dis && !msg_dis.contains("not loaded") {
+                    report.warnings.push("Failed disabling $t: $msg_dis")
+                }
+            }
+        }
+    }
+    report
+}
+
+pub fn get_timer_statuses() -> Map<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let out: Map<str, str> = Map.new()
+    let (ok, stdout) = run_systemctl(["list-timers", "--all", "--no-pager", "--no-legend", "ada-*.timer"])
+    if !ok || stdout.is_empty() { return out }
+    for line in stdout.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        let parts = trimmed.split(" ")
+        for p in parts {
+            if p.starts_with("ada-") && p.ends_with(".timer") {
+                out.insert(p.clone(), trimmed.clone())
+                break
+            }
+        }
+    }
+    out
+}
+
+/// Losslessly update `enabled = true|false` in a job's TOML file using Blood's `toml.set_value`.
+pub fn set_job_enabled_in_file(job_path: str, enabled: bool) needs { std.sys.Fs } fails { AdaError } {
+    let text = std.sys.Fs.read_text(job_path) catch {
+        _ => fail .Io { message: "job file does not exist: $job_path" }
+    }
+    let val_str = if enabled { "true" } else { "false" }
+    let updated = toml.set_value(text, "enabled", val_str) catch {
+        _ => fail .Config { message: "failed updating enabled field in $job_path" }
+    }
+    std.sys.write_text(job_path, updated) catch {
+        _ => fail .Io { message: "failed saving $job_path" }
+    }
+}

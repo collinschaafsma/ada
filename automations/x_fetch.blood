@@ -1,0 +1,800 @@
+namespace ada.auto
+
+/// Open a visible Chromium window with a persistent profile so the user can sign in once manually.
+pub fn launch_login_browser(
+    cfg: AppConfig,
+    profile_name: str,
+    url: str,
+) needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { AdaError } {
+    if cfg.browser.executable_path.is_empty() {
+        fail .Config { message: "no Chromium/Chrome executable found; set [browser].executable_path in ~/.config/ada/config.toml" }
+    }
+    let profile_dir = std.path.join(cfg.profiles_dir(), profile_name)
+    std.sys.Fs.make_dir_all(profile_dir) catch {
+        std.sys.IoError { .. } => fail .Io { message: "failed creating profile dir $profile_dir" }
+    }
+
+    let _ = try std.sys.Stdio.write_out(
+        std.bytes.of_str("Opening Chromium with persistent profile: $profile_dir\nNavigating to: $url\nLog in normally, confirm your feed loads, then close the browser window.\n").view_of()
+    )
+
+    let cmd = std.sys.command(cfg.browser.executable_path)
+    std.sys.arg(mut cmd, "--user-data-dir=$profile_dir")
+    std.sys.arg(mut cmd, "--no-first-run")
+    std.sys.arg(mut cmd, "--no-default-browser-check")
+    std.sys.arg(mut cmd, "--disable-blink-features=AutomationControlled")
+    std.sys.arg(mut cmd, "--window-size=${cfg.browser.viewport_width},${cfg.browser.viewport_height}")
+    std.sys.arg(mut cmd, url)
+
+    let _ = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => fail .Cdp { message: "failed launching Chromium for login" }
+    }
+    let _ = try std.sys.Stdio.write_out(
+        std.bytes.of_str("Saved browser session in $profile_dir.\n").view_of()
+    )
+}
+
+/// Seed an X.com persistent Chromium profile headlessly over CDP using user-supplied cookies.
+pub fn seed_x_cookies(
+    cfg: AppConfig,
+    profile_name: str,
+    auth_token: str,
+    ct0: str,
+) needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { AdaError } {
+    if auth_token.trim().is_empty() || ct0.trim().is_empty() {
+        fail .Config { message: "both auth_token and ct0 cookie values are required" }
+    }
+    let profile_dir = std.path.join(cfg.profiles_dir(), profile_name)
+    std.sys.Fs.make_dir_all(profile_dir) catch {
+        std.sys.IoError { .. } => fail .Io { message: "failed creating profile dir $profile_dir" }
+    }
+
+    let _ = try std.sys.Stdio.write_out(
+        std.bytes.of_str("Starting headless Chromium and verifying X.com session...\n").view_of()
+    )
+
+    let (child, port) = spawn_headless_chromium(
+        cfg.browser.executable_path,
+        profile_dir,
+        cfg.browser.viewport_width,
+        cfg.browser.viewport_height,
+    )?
+
+    let ws_path = cdp_discover_page_ws_path(port) catch {
+        e => {
+            child.abort()
+            fail e
+        }
+    }
+    let cdp = CdpClient.connect(port, ws_path) catch {
+        e => {
+            child.abort()
+            fail e
+        }
+    }
+
+    let ok = seed_cookies_via_cdp(mut cdp, auth_token.trim(), ct0.trim(), profile_name) catch {
+        e => {
+            let _ = try cdp.call("Browser.close", "{}", 2_000)
+            CdpClient.close(move cdp)
+            let _ = child.wait_within(3_000_000_000) ?? .None
+            child.abort()
+            fail e
+        }
+    }
+
+    // Close Chromium gracefully so it flushes the persisted cookie store to disk.
+    let _ = try cdp.call("Browser.close", "{}", 3_000)
+    CdpClient.close(move cdp)
+    let exited = child.wait_within(4_000_000_000) ?? .None
+    if exited.is_none() {
+        child.abort()
+    } else {
+        let _ = try child.close()
+    }
+
+    if ok {
+        let _ = try std.sys.Stdio.write_out(
+            std.bytes.of_str("Verified X.com login and saved persistent session in $profile_dir.\n").view_of()
+        )
+    } else {
+        let _ = try std.sys.Stdio.write_out(
+            std.bytes.of_str("Saved cookies in $profile_dir (feed check timed out; try `ada auto run x-ai-digest --dry-run --print --verbose`).\n").view_of()
+        )
+    }
+}
+
+priv fn seed_cookies_via_cdp(
+    mut cdp: CdpClient,
+    auth_token: str,
+    ct0: str,
+    profile_name: str,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { AdaError } {
+    let _ = cdp.call("Network.enable", "{}", 8_000)?
+    let _ = cdp.call("Page.enable", "{}", 8_000)?
+    let _ = cdp.call("Runtime.enable", "{}", 8_000)?
+
+    let now_sec: i64 = std.time.wall_ns() / 1_000_000_000
+    let expires_sec: i64 = now_sec + (365 * 24 * 3600)
+
+    let auth_json = std.json.encode(auth_token)
+    let ct0_json = std.json.encode(ct0)
+
+    let c1 = "{\"name\":\"auth_token\",\"value\":$auth_json,\"domain\":\".x.com\",\"path\":\"/\",\"secure\":true,\"httpOnly\":true,\"sameSite\":\"None\",\"expires\":$expires_sec}"
+    let c2 = "{\"name\":\"ct0\",\"value\":$ct0_json,\"domain\":\".x.com\",\"path\":\"/\",\"secure\":true,\"httpOnly\":false,\"sameSite\":\"Lax\",\"expires\":$expires_sec}"
+
+    let _ = cdp.call("Network.setCookie", c1, 8_000)?
+    let _ = cdp.call("Network.setCookie", c2, 8_000)?
+
+    // Navigate to x.com/home to verify session and let Chromium flush cookies cleanly.
+    let _ = cdp.call("Page.navigate", "{\"url\":\"https://x.com/home\"}", 15_000)?
+    let _ = cdp.drain_events(3_000)?
+
+    let cur_url = cdp.eval_string("location.href", 5_000) catch { _ => "" }
+    if is_login_or_challenge_url(cur_url) {
+        fail .SessionExpired {
+            profile: profile_name.clone()
+            message: "X rejected those cookies (redirected to $cur_url). Double-check fresh auth_token and ct0 from an active x.com tab."
+        }
+    }
+
+    for _attempt in 0..10 {
+        let check = cdp.eval_string(
+            r#"document.querySelector('article[data-testid="tweet"], [data-testid="SideNav_AccountSwitcher_Button"]') ? 'ok' : (document.querySelector('a[href="/login"], a[href="/i/flow/login"]') ? 'login' : 'wait')"#,
+            4_000,
+        ) catch { _ => "wait" }
+        if check == "ok" { return true }
+        if check == "login" {
+            fail .SessionExpired {
+                profile: profile_name.clone()
+                message: "X still showed a sign-in wall with those cookies. Double-check fresh auth_token and ct0 from https://x.com."
+            }
+        }
+        let _ = cdp.drain_events(1_000)?
+    }
+    false
+}
+
+/// Parse X's RFC-2822 timestamp (e.g. "Sun Dec 27 18:00:00 +0000 2026") or RFC-3339 to UTC ISO-8601.
+pub fn parse_x_timestamp_iso(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return "" }
+
+    // Already ISO-8601 / RFC-3339?
+    if trimmed.len() >= 19 && trimmed.byte(4) == '-' && trimmed.byte(7) == '-' {
+        if (try std.time.parse_rfc3339(trimmed)) is .Ok(ts) {
+            return std.time.format_datetime_utc(std.time.utc(ts))
+        }
+        return trimmed
+    }
+
+    // X GraphQL format: "Sun Dec 27 18:00:00 +0000 2026"
+    let parts = trimmed.split(" ")
+    if parts.len() >= 6 {
+        let mon = month_num(parts[1])
+        let day = parts[2]
+        let hms = parts[3]
+        let year = parts[5]
+        if !mon.is_empty() && hms.len() == 8 {
+            let day2 = if day.len() == 1 { "0$day" } else { day.clone() }
+            return "$year-$mon-${day2}T${hms}Z"
+        }
+    }
+    ""
+}
+
+priv fn month_num(m: str) -> str {
+    match m {
+        "Jan" => "01"
+        "Feb" => "02"
+        "Mar" => "03"
+        "Apr" => "04"
+        "May" => "05"
+        "Jun" => "06"
+        "Jul" => "07"
+        "Aug" => "08"
+        "Sep" => "09"
+        "Oct" => "10"
+        "Nov" => "11"
+        "Dec" => "12"
+        _ => ""
+    }
+}
+
+priv fn is_timeline_graphql_url(url: str) -> bool {
+    if !url.contains("/i/api/graphql/") { return false }
+    url.contains("HomeLatestTimeline")
+        || url.contains("HomeTimeline")
+        || url.contains("ListLatestTweetsTimeline")
+        || url.contains("Bookmarks")
+        || url.contains("UserTweets")
+        || url.contains("SearchTimeline")
+}
+
+priv fn is_login_or_challenge_url(url: str) -> bool {
+    url.contains("/i/flow/login")
+        || url.contains("/login")
+        || url.contains("/account/access")
+        || url.contains("/account/login_challenge")
+}
+
+priv fn unwrap_tweet_node(node: std.json.DocNode) -> Option<std.json.DocNode> from { node } {
+    if !node.is_object() { return .None }
+    if node.get("__typename") is .Some(tn) {
+        let name = tn.as_str() ?? ""
+        if name == "TweetTombstone" { return .None }
+        if name == "TweetWithVisibilityResults" {
+            return node.get("tweet")
+        }
+    }
+    if node.get("legacy").is_some() || node.get("rest_id").is_some() {
+        return .Some(node)
+    }
+    .None
+}
+
+priv fn extract_user_info(tweet: std.json.DocNode) -> (str, str) {
+    let user_res = match tweet.get("core") {
+        .Some(c) => match c.get("user_results") {
+            .Some(ur) => match ur.get("result") {
+                .Some(r) => r
+                .None => return ("", "")
+            }
+            .None => return ("", "")
+        }
+        .None => return ("", "")
+    }
+    let name: str = ""
+    let handle: str = ""
+    if user_res.get("core") is .Some(uc) {
+        if uc.get("name") is .Some(n) { name = n.as_str() ?? "" }
+        if uc.get("screen_name") is .Some(s) { handle = s.as_str() ?? "" }
+    }
+    if user_res.get("legacy") is .Some(ul) {
+        if name.is_empty() {
+            if ul.get("name") is .Some(n) { name = n.as_str() ?? "" }
+        }
+        if handle.is_empty() {
+            if ul.get("screen_name") is .Some(s) { handle = s.as_str() ?? "" }
+        }
+    }
+    (move name, move handle)
+}
+
+priv fn expand_urls_from_entities(
+    mut text: str,
+    entities_opt: Option<std.json.DocNode>,
+    mut links: Vec<str>,
+) {
+    let .Some(entities) = entities_opt else { return }
+    let .Some(urls) = entities.get("urls") else { return }
+    let it = urls.elems()
+    while it.next(urls) is .Some(u) {
+        let short_url = match u.get("url") {
+            .Some(n) => n.as_str() ?? ""
+            .None => ""
+        }
+        let expanded = match u.get("expanded_url") {
+            .Some(n) => n.as_str() ?? ""
+            .None => ""
+        }
+        if !short_url.is_empty() && !expanded.is_empty() {
+            text = text.replace(short_url, expanded)
+        }
+        if !expanded.is_empty()
+            && !expanded.starts_with("https://x.com/")
+            && !expanded.starts_with("https://twitter.com/")
+            && !links.contains(expanded)
+        {
+            links.push(move expanded)
+        }
+    }
+}
+
+priv fn extract_tweet_text_and_links(tweet: std.json.DocNode) -> (str, Vec<str>) {
+    let text: str = ""
+    let links: Vec<str> = []
+    let used_note: bool = false
+
+    if tweet.get("note_tweet") is .Some(nt) {
+        if nt.get("note_tweet_results") is .Some(ntr) {
+            if ntr.get("result") is .Some(res) {
+                if res.get("text") is .Some(tn) {
+                    let note_txt = tn.as_str() ?? ""
+                    if !note_txt.is_empty() {
+                        text = move note_txt
+                        used_note = true
+                        expand_urls_from_entities(mut text, res.get("entity_set"), mut links)
+                    }
+                }
+            }
+        }
+    }
+
+    if tweet.get("legacy") is .Some(leg) {
+        if !used_note {
+            if leg.get("full_text") is .Some(ft) {
+                text = ft.as_str() ?? ""
+            }
+        }
+        expand_urls_from_entities(mut text, leg.get("entities"), mut links)
+    }
+
+    (text.trim(), move links)
+}
+
+priv fn get_u64_field(node: std.json.DocNode, key: str) -> u64 {
+    if node.get(key) is .Some(v) {
+        return v.as_u64() ?? 0
+    }
+    0
+}
+
+priv fn parse_tweet_node(raw_node: std.json.DocNode, source_name: str) -> Option<FetchedItem> {
+    let .Some(initial) = unwrap_tweet_node(raw_node) else { return .None }
+    let tweet = initial
+    let retweeted_by: str = ""
+
+    if tweet.get("legacy") is .Some(leg0) {
+        if leg0.get("retweeted_status_result") is .Some(rt_wrap) {
+            if rt_wrap.get("result") is .Some(rt_res) {
+                if unwrap_tweet_node(rt_res) is .Some(unwrapped) {
+                    let (_, rt_handle) = extract_user_info(tweet)
+                    retweeted_by = move rt_handle
+                    tweet = unwrapped
+                }
+            }
+        }
+    }
+
+    let tweet_id: str = match tweet.get("rest_id") {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+    if tweet_id.is_empty() {
+        if tweet.get("legacy") is .Some(leg) {
+            if leg.get("id_str") is .Some(v) {
+                tweet_id = v.as_str() ?? ""
+            }
+        }
+    }
+    if tweet_id.is_empty() { return .None }
+
+    let (name, handle) = extract_user_info(tweet)
+    let (text, links) = extract_tweet_text_and_links(tweet)
+    if text.is_empty() { return .None }
+
+    let created_iso: str = ""
+    let metrics = ItemMetrics {}
+    if tweet.get("legacy") is .Some(leg) {
+        if leg.get("created_at") is .Some(ca) {
+            created_iso = parse_x_timestamp_iso(ca.as_str() ?? "")
+        }
+        metrics = ItemMetrics {
+            likes: get_u64_field(leg, "favorite_count")
+            reposts: get_u64_field(leg, "retweet_count")
+            replies: get_u64_field(leg, "reply_count")
+            bookmarks: get_u64_field(leg, "bookmark_count")
+        }
+    }
+
+    let url = if !handle.is_empty() {
+        "https://x.com/$handle/status/$tweet_id"
+    } else {
+        "https://x.com/i/web/status/$tweet_id"
+    }
+
+    let quoted_opt: Option<QuotedTweet> = .None
+    if tweet.get("quoted_status_result") is .Some(qw) {
+        if qw.get("result") is .Some(qr) {
+            if unwrap_tweet_node(qr) is .Some(qt) {
+                let (q_name, q_handle) = extract_user_info(qt)
+                let (q_text, q_links) = extract_tweet_text_and_links(qt)
+                let q_id = match qt.get("rest_id") {
+                    .Some(v) => v.as_str() ?? ""
+                    .None => ""
+                }
+                let q_url = if !q_handle.is_empty() && !q_id.is_empty() {
+                    "https://x.com/$q_handle/status/$q_id"
+                } else {
+                    ""
+                }
+                if !q_text.is_empty() {
+                    quoted_opt = .Some(QuotedTweet {
+                        author: move q_name
+                        author_handle: move q_handle
+                        text: move q_text
+                        url: move q_url
+                    })
+                }
+                for ql in move q_links {
+                    if !links.contains(ql) { links.push(move ql) }
+                }
+            }
+        }
+    }
+
+    .Some(FetchedItem {
+        item_key: "x:$tweet_id"
+        source: source_name.clone()
+        text: move text
+        author: move name
+        author_handle: move handle
+        url: move url
+        created_at: move created_iso
+        metrics: move metrics
+        retweeted_by: move retweeted_by
+        links: move links
+        quoted_tweet: move quoted_opt
+    })
+}
+
+priv fn walk_graphql_node(
+    node: std.json.DocNode,
+    source_name: str,
+    mut seen: Set<str>,
+    mut out: Vec<FetchedItem>,
+    depth: u64,
+) {
+    if depth > 48 { return }
+    if node.is_object() {
+        // Skip promoted / ad tweets cleanly.
+        if node.get("promotedMetadata").is_some() { return }
+        if node.get("tweet_results") is .Some(tr) {
+            if tr.get("result") is .Some(res) {
+                if parse_tweet_node(res, source_name) is .Some(item) {
+                    if seen.insert(item.item_key.clone()) {
+                        out.push(move item)
+                    }
+                }
+            }
+            return
+        }
+        let it = node.fields()
+        while it.next(node) is .Some(f) {
+            walk_graphql_node(f.value, source_name, mut seen, mut out, depth + 1)
+        }
+    } else if node.is_array() {
+        let it = node.elems()
+        while it.next(node) is .Some(elem) {
+            walk_graphql_node(elem, source_name, mut seen, mut out, depth + 1)
+        }
+    }
+}
+
+/// Extract normalized tweets from any X.com GraphQL timeline JSON response.
+pub fn extract_tweets_from_graphql(payload_json: str, source_name: str) -> Vec<FetchedItem> {
+    let doc = std.json.Doc.parse(payload_json) catch { _ => return [] }
+    let seen: Set<str> = Set.new()
+    let out: Vec<FetchedItem> = []
+    walk_graphql_node(doc.root(), source_name, mut seen, mut out, 0)
+    out
+}
+
+priv fn process_cdp_events(
+    events: Vec<str>,
+    mut pending_req_ids: Map<str, str>,
+    mut ready_req_ids: Vec<(str, str)>,
+    source_name: str,
+) {
+    for raw in events {
+        let doc = std.json.Doc.parse(raw) catch { _ => continue }
+        let root = doc.root()
+        let method = match root.get("method") {
+            .Some(m) => m.as_str() ?? ""
+            .None => continue
+        }
+        let .Some(params) = root.get("params") else { continue }
+
+        if method == "Network.responseReceived" {
+            let req_id = match params.get("requestId") {
+                .Some(n) => n.as_str() ?? ""
+                .None => continue
+            }
+            let .Some(resp) = params.get("response") else { continue }
+            let url = match resp.get("url") {
+                .Some(u) => u.as_str() ?? ""
+                .None => continue
+            }
+            let status = get_u64_field(resp, "status")
+            if status == 200 && is_timeline_graphql_url(url) {
+                pending_req_ids.insert(move req_id, source_name.clone())
+            }
+        } else if method == "Network.loadingFinished" {
+            let req_id = match params.get("requestId") {
+                .Some(n) => n.as_str() ?? ""
+                .None => continue
+            }
+            if pending_req_ids.remove(req_id) is .Some(src) {
+                ready_req_ids.push((move req_id, move src))
+            }
+        }
+    }
+}
+
+priv fn collect_ready_bodies(
+    mut cdp: CdpClient,
+    mut ready_req_ids: Vec<(str, str)>,
+    mut seen: Set<str>,
+    mut collected: Vec<FetchedItem>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let batch = std.mem.take(mut ready_req_ids)
+    for pair in move batch {
+        let req_id = pair.0
+        let src = pair.1
+        let encoded_id = std.json.encode(req_id)
+        let reply = cdp.call("Network.getResponseBody", "{\"requestId\":$encoded_id}", 8_000) catch {
+            _ => continue
+        }
+        let doc = std.json.Doc.parse(reply) catch { _ => continue }
+        let root = doc.root()
+        if root.get("result") is .Some(res) {
+            if res.get("body") is .Some(bn) {
+                if bn.as_str() is .Some(body_str) {
+                    let parsed = extract_tweets_from_graphql(body_str, src)
+                    for item in move parsed {
+                        if seen.insert(item.item_key.clone()) {
+                            collected.push(move item)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn dom_fallback_extract(
+    mut cdp: CdpClient,
+    source_name: str,
+) -> Vec<FetchedItem> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let js = r#"JSON.stringify(Array.from(document.querySelectorAll('article[data-testid="tweet"]')).map(art => { const t = art.querySelector('[data-testid="tweetText"]'); const text = t ? t.innerText.trim() : ''; const tm = art.querySelector('time'); const dt = tm ? (tm.getAttribute('datetime') || '') : ''; const a = tm ? tm.closest('a') : art.querySelector('a[href*="/status/"]'); const href = a ? (a.getAttribute('href') || '') : ''; const u = art.querySelector('[data-testid="User-Name"]'); const ut = u ? u.innerText : ''; return { text, dt, href, ut }; }).filter(x => x.text && x.href.includes('/status/')))"#
+    let json_str = cdp.eval_string(js, 8_000) catch { _ => return [] }
+    if json_str.is_empty() { return [] }
+    let doc = std.json.Doc.parse(json_str) catch { _ => return [] }
+    let root = doc.root()
+    let out: Vec<FetchedItem> = []
+    let it = root.elems()
+    while it.next(root) is .Some(row) {
+        let text = match row.get("text") { .Some(n) => n.as_str() ?? "", .None => "" }
+        let href = match row.get("href") { .Some(n) => n.as_str() ?? "", .None => "" }
+        let dt_raw = match row.get("dt") { .Some(n) => n.as_str() ?? "", .None => "" }
+        let ut = match row.get("ut") { .Some(n) => n.as_str() ?? "", .None => "" }
+        let status_idx = href.find("/status/") catch { std.NotFound => continue }
+        let after: view str = href[(status_idx + 8)..]
+        let after_owned = after.to_owned()
+        let id_parts = after_owned.split("/")
+        let tid = if id_parts.is_empty() { "" } else { id_parts[0].clone() }
+        if tid.is_empty() || text.is_empty() { continue }
+        let user_lines = ut.lines()
+        let author = if user_lines.is_empty() { "" } else { user_lines[0].trim() }
+        let handle: str = ""
+        for ul in user_lines {
+            let trimmed = ul.trim()
+            if trimmed.starts_with("@") && trimmed.len() > 1 {
+                let hv: view str = trimmed[1..]
+                handle = hv.to_owned()
+                break
+            }
+        }
+        let url = if href.starts_with("/") { "https://x.com$href" } else { href }
+        out.push(FetchedItem {
+            item_key: "x:$tid"
+            source: source_name.clone()
+            text: text.trim()
+            author: move author
+            author_handle: move handle
+            url: move url
+            created_at: parse_x_timestamp_iso(dt_raw)
+        })
+    }
+    out
+}
+
+/// Fetch posts from X.com targets by driving local Chromium directly over pure-Blood CDP.
+pub fn fetch_x_browser(
+    cfg: AppConfig,
+    job: JobConfig,
+) -> FetchResult needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { AdaError } {
+    let profile_name = if job.fetch.profile.is_empty() { "x" } else { job.fetch.profile.clone() }
+    let profile_dir = std.path.join(cfg.profiles_dir(), profile_name)
+    let profile_exists = std.sys.Fs.exists(profile_dir) ?? false
+    let profile_entries = if profile_exists {
+        std.sys.Fs.list(profile_dir) ?? []
+    } else {
+        []
+    }
+    if !profile_exists || profile_entries.is_empty() {
+        fail .SessionExpired {
+            profile: profile_name.clone()
+            message: "no saved browser profile at $profile_dir. Run `ada auto login $profile_name` once to sign in."
+        }
+    }
+
+    let targets: Vec<FetchTarget> = if job.fetch.targets.is_empty() {
+        [FetchTarget { name: "Following", url: "https://x.com/home", tab: "Following", max_scrolls: 8 }]
+    } else {
+        job.fetch.targets.clone()
+    }
+
+    let (child, port) = spawn_headless_chromium(
+        cfg.browser.executable_path,
+        profile_dir,
+        cfg.browser.viewport_width,
+        cfg.browser.viewport_height,
+    )?
+
+    let ws_path = cdp_discover_page_ws_path(port) catch {
+        e => {
+            child.abort()
+            fail e
+        }
+    }
+    let cdp = CdpClient.connect(port, ws_path) catch {
+        e => {
+            child.abort()
+            fail e
+        }
+    }
+
+    let result = fetch_x_with_cdp(mut cdp, targets, profile_name, job.fetch) catch {
+        e => {
+            let _ = try cdp.call("Browser.close", "{}", 2_000)
+            CdpClient.close(move cdp)
+            child.abort()
+            fail e
+        }
+    }
+
+    let _ = try cdp.call("Browser.close", "{}", 2_000)
+    CdpClient.close(move cdp)
+    let _ = child.wait_within(1_500_000_000) ?? .None
+    child.abort()
+    result
+}
+
+priv fn fetch_x_with_cdp(
+    mut cdp: CdpClient,
+    targets: Vec<FetchTarget>,
+    profile_name: str,
+    fetch_cfg: FetchConfig,
+) -> FetchResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { AdaError } {
+    let _ = cdp.call("Network.enable", "{\"maxTotalBufferSize\":33554432,\"maxResourceBufferSize\":16777216}", 8_000)?
+    let _ = cdp.call("Page.enable", "{}", 8_000)?
+    let _ = cdp.call("Runtime.enable", "{}", 8_000)?
+
+    let seen: Set<str> = Set.new()
+    let collected: Vec<FetchedItem> = []
+    let warnings: Vec<str> = []
+
+    for target in targets {
+        let pending_reqs: Map<str, str> = Map.new()
+        let ready_reqs: Vec<(str, str)> = []
+        let before_count = collected.len()
+
+        let url_json = std.json.encode(target.url)
+        let _ = cdp.call("Page.navigate", "{\"url\":$url_json}", 15_000)?
+
+        // Wait for initial load & check login wall / redirects.
+        let evs0 = cdp.drain_events(3_200)?
+        process_cdp_events(evs0, mut pending_reqs, mut ready_reqs, target.name)
+
+        let current_url = cdp.eval_string("location.href", 5_000) catch { _ => "" }
+        if is_login_or_challenge_url(current_url) {
+            fail .SessionExpired {
+                profile: profile_name.clone()
+                message: "X redirected to login/challenge ($current_url). Run `ada auto login $profile_name` to sign in again."
+            }
+        }
+
+        // Wait up to ~12s for tweets or account switcher to appear.
+        let feed_ready: bool = false
+        for _attempt in 0..12 {
+            let check = cdp.eval_string(
+                r#"document.querySelector('article[data-testid="tweet"], [data-testid="SideNav_AccountSwitcher_Button"]') ? 'ok' : (document.querySelector('a[href="/login"], a[href="/i/flow/login"]') ? 'login' : 'wait')"#,
+                4_000,
+            ) catch { _ => "wait" }
+            if check == "ok" {
+                feed_ready = true
+                break
+            }
+            if check == "login" {
+                fail .SessionExpired {
+                    profile: profile_name.clone()
+                    message: "X is showing a sign-in wall on ${target.url}. Run `ada auto login $profile_name` to refresh your session."
+                }
+            }
+            let evs = cdp.drain_events(1_000)?
+            process_cdp_events(evs, mut pending_reqs, mut ready_reqs, target.name)
+        }
+
+        if !feed_ready {
+            warnings.push("Timed out waiting for feed on ${target.name} (${target.url})")
+            continue
+        }
+
+        // Switch tab (e.g. "Following") if requested.
+        if !target.tab.is_empty() {
+            let tab_json = std.json.encode(target.tab)
+            let click_js = "(() => { const want = $tab_json; for (const el of document.querySelectorAll('[role=\"tab\"]')) { if ((el.innerText || '').trim().includes(want)) { el.click(); return 'clicked'; } } return 'missing'; })()"
+            let clicked = cdp.eval_string(click_js, 5_000) catch { _ => "missing" }
+            if clicked != "clicked" {
+                warnings.push("Could not find tab '${target.tab}' on ${target.url}")
+            }
+            let evs_tab = cdp.drain_events(2_500)?
+            process_cdp_events(evs_tab, mut pending_reqs, mut ready_reqs, target.name)
+        }
+
+        collect_ready_bodies(mut cdp, mut ready_reqs, mut seen, mut collected)
+
+        // Scroll gently to load recent posts.
+        for _step in 0..target.max_scrolls {
+            let _ = try cdp.eval_string("window.scrollBy(0, 2200); 'ok'", 5_000)
+            let evs_sc = cdp.drain_events(1_400)?
+            process_cdp_events(evs_sc, mut pending_reqs, mut ready_reqs, target.name)
+            collect_ready_bodies(mut cdp, mut ready_reqs, mut seen, mut collected)
+            if fetch_cfg.max_items > 0 && collected.len() >= fetch_cfg.max_items * 2 {
+                break
+            }
+        }
+
+        // Final drain & DOM fallback if GraphQL captured nothing for this target.
+        let evs_end = cdp.drain_events(800)?
+        process_cdp_events(evs_end, mut pending_reqs, mut ready_reqs, target.name)
+        collect_ready_bodies(mut cdp, mut ready_reqs, mut seen, mut collected)
+
+        if collected.len() == before_count {
+            let dom_items = dom_fallback_extract(mut cdp, target.name)
+            let added: u64 = 0
+            for di in move dom_items {
+                if seen.insert(di.item_key.clone()) {
+                    collected.push(move di)
+                    added += 1
+                }
+            }
+            if added > 0 {
+                warnings.push("Used DOM fallback for '${target.name}' ($added items)")
+            }
+        }
+    }
+
+    // Filter by age and engagement, sort newest first, cap at max_items.
+    let now_ts = std.sys.Clock.wall()
+    let cutoff_ns: i64 = if fetch_cfg.max_age_hours > 0 {
+        now_ts.ns - (fetch_cfg.max_age_hours.to_i64() * 3600 * 1_000_000_000)
+    } else {
+        0
+    }
+
+    let filtered: Vec<FetchedItem> = []
+    for item in move collected {
+        if cutoff_ns > 0 && !item.created_at.is_empty() {
+            if (try std.time.parse_rfc3339(item.created_at)) is .Ok(ts) {
+                if ts.ns < cutoff_ns { continue }
+            }
+        }
+        if fetch_cfg.min_engagement > 0 {
+            let score = item.metrics.likes + item.metrics.reposts
+            if score < fetch_cfg.min_engagement { continue }
+        }
+        filtered.push(move item)
+    }
+
+    filtered.sort_by { a, b =>
+        if a.created_at > b.created_at {
+            Ordering.Less
+        } else if a.created_at < b.created_at {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+
+    if fetch_cfg.max_items > 0 && filtered.len() > fetch_cfg.max_items {
+        filtered.truncate(fetch_cfg.max_items)
+    }
+
+    FetchResult {
+        items: move filtered
+        warnings: move warnings
+    }
+}

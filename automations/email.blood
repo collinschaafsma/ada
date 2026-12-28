@@ -1,0 +1,273 @@
+namespace ada.auto
+
+/// Render Markdown to a clean, mobile-friendly HTML email using Blood's native `md` package.
+pub fn render_markdown_email(subject: str, markdown_body: str) -> str {
+    let raw_html = md.to_html(markdown_body)
+    let styled = raw_html
+        .replace("<h1>", "<h1 style=\"font-size:20px;margin:20px 0 10px;color:#111827;\">")
+        .replace("<h2>", "<h2 style=\"font-size:17px;margin:22px 0 8px;padding-bottom:4px;border-bottom:1px solid #e4e4e7;color:#111827;\">")
+        .replace("<h3>", "<h3 style=\"font-size:15px;margin:16px 0 6px;color:#1f2937;\">")
+        .replace("<a ", "<a style=\"color:#2563eb;text-decoration:none;\" ")
+        .replace("<blockquote>", "<blockquote style=\"margin:12px 0;padding:8px 14px;border-left:3px solid #d4d4d8;color:#52525b;background:#fafafa;\">")
+        .replace("<ul>", "<ul style=\"padding-left:20px;margin:8px 0 14px;\">")
+        .replace("<li>", "<li style=\"margin-bottom:6px;\">")
+
+    let esc_buf = std.bytes.Bytes.new()
+    xml.escape_text(mut esc_buf, subject)
+    let safe_title = esc_buf.to_str() ?? subject.clone()
+
+    """
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>$safe_title</title>
+</head>
+<body style="margin:0;padding:0;background-color:#f6f7f9;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#18181b;line-height:1.6;">
+  <div style="max-width:680px;margin:24px auto;background:#ffffff;border:1px solid #e4e4e7;border-radius:10px;overflow:hidden;">
+    <div style="padding:20px 28px;border-bottom:1px solid #e4e4e7;background:#111827;color:#f9fafb;">
+      <div style="font-size:12px;text-transform:uppercase;letter-spacing:0.08em;color:#9ca3af;margin-bottom:4px;">Ada · Automated Briefing</div>
+      <div style="font-size:20px;font-weight:600;line-height:1.3;">$safe_title</div>
+    </div>
+    <div style="padding:24px 28px;font-size:15px;">
+      $styled
+    </div>
+    <div style="padding:14px 28px;border-top:1px solid #f0f0f2;font-size:12px;color:#71717a;background:#fafafa;">
+      Generated locally by <strong>Ada</strong> (Blood) + <code>agy</code>
+    </div>
+  </div>
+</body>
+</html>
+"""
+}
+
+/// Build an RFC 5322 multipart/alternative MIME message (plain text + HTML).
+pub fn build_mime_message(
+    from_addr: str,
+    to_addr: str,
+    subject: str,
+    text_body: str,
+    html_body: str,
+    boundary: str,
+) -> str {
+    let out: str = ""
+    out.push("From: $from_addr\r\n")
+    out.push("To: $to_addr\r\n")
+    out.push("Subject: $subject\r\n")
+    out.push("MIME-Version: 1.0\r\n")
+    out.push("Content-Type: multipart/alternative; boundary=\"$boundary\"\r\n")
+    out.push("\r\n")
+    out.push("--$boundary\r\n")
+    out.push("Content-Type: text/plain; charset=utf-8\r\n")
+    out.push("Content-Transfer-Encoding: 8bit\r\n")
+    out.push("\r\n")
+    out.push(text_body.replace("\r\n", "\n").replace("\n", "\r\n"))
+    out.push("\r\n--$boundary\r\n")
+    out.push("Content-Type: text/html; charset=utf-8\r\n")
+    out.push("Content-Transfer-Encoding: 8bit\r\n")
+    out.push("\r\n")
+    out.push(html_body.replace("\r\n", "\n").replace("\n", "\r\n"))
+    out.push("\r\n--$boundary--\r\n")
+    out
+}
+
+priv fn validate_smtp(smtp: SmtpConfig, to_override: str) -> (str, str) fails { AdaError } {
+    let missing: Vec<str> = []
+    if smtp.host.is_empty() { missing.push("smtp.host (SMTP_HOST)") }
+    if smtp.username.is_empty() { missing.push("smtp.username (SMTP_USERNAME)") }
+    if smtp.password.is_empty() { missing.push("smtp.password (SMTP_PASSWORD)") }
+    let from_addr = if !smtp.from_address.is_empty() { smtp.from_address.clone() } else { smtp.username.clone() }
+    if from_addr.is_empty() { missing.push("smtp.from_address (SMTP_FROM)") }
+    let to_addr = if !to_override.is_empty() {
+        to_override.clone()
+    } else if !smtp.default_to.is_empty() {
+        smtp.default_to.clone()
+    } else {
+        smtp.username.clone()
+    }
+    if to_addr.is_empty() { missing.push("deliver.to or smtp.default_to (SMTP_DEFAULT_TO)") }
+
+    if !missing.is_empty() {
+        fail .Config {
+            message: "incomplete SMTP config — missing: ${std.text.join(missing, ", ")}. Configure ~/.config/ada/config.toml and ~/.config/ada/.env."
+        }
+    }
+    (move from_addr, move to_addr)
+}
+
+priv fn escape_curl_config(s: str) -> str {
+    s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "").replace("\r", "")
+}
+
+/// Send an email via OpenSSL-backed `curl` SMTP/SMTPS, keeping credentials out of process argv.
+pub fn send_email(
+    cfg: AppConfig,
+    to_override: str,
+    subject: str,
+    text_body: str,
+    html_body: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { AdaError } {
+    let (from_addr, to_addr) = validate_smtp(cfg.smtp, to_override)?
+    let curl = find_in_path("curl") ?? ""
+    if curl.is_empty() {
+        fail .Deliver { message: "curl not found in PATH for SMTP delivery" }
+    }
+
+    let now_ns = std.time.wall_ns()
+    let boundary = "ada-mime-${now_ns}"
+    let mime = build_mime_message(from_addr, to_addr, subject, text_body, html_body, boundary)
+
+    // Store SMTP auth temporarily in a private file inside data_dir/locks so password never enters argv.
+    std.sys.Fs.make_dir_all(cfg.locks_dir()) catch {
+        _ => fail .Io { message: "failed creating temp dir ${cfg.locks_dir()}" }
+    }
+    let cred_path = std.path.join(cfg.locks_dir(), ".smtp-${std.sys.Process.pid()}-${now_ns}.cfg")
+    let user_esc = escape_curl_config("${cfg.smtp.username}:${cfg.smtp.password}")
+    let cred_content = "user = \"$user_esc\"\n"
+    std.sys.write_text(cred_path, cred_content) catch {
+        _ => fail .Io { message: "failed creating temporary SMTP auth file" }
+    }
+    defer {
+        let _ = try std.sys.Fs.remove(cred_path)
+    }
+
+    // Restrict permissions on temp auth file via chmod 600 if available.
+    if find_in_path("chmod") is .Some(chmod_bin) {
+        let ch = std.sys.command(chmod_bin)
+        std.sys.arg(mut ch, "600")
+        std.sys.arg(mut ch, cred_path)
+        let _ = try std.sys.Process.run_status(ch)
+    }
+
+    let scheme = if cfg.smtp.use_ssl { "smtps" } else { "smtp" }
+    let smtp_url = "$scheme://${cfg.smtp.host}:${cfg.smtp.port}"
+
+    let cmd = std.sys.command(curl)
+    std.sys.arg(mut cmd, "-fsS")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "30")
+    std.sys.arg(mut cmd, "--url")
+    std.sys.arg(mut cmd, smtp_url)
+    if !cfg.smtp.use_ssl && cfg.smtp.use_starttls {
+        std.sys.arg(mut cmd, "--ssl-reqd")
+    }
+    std.sys.arg(mut cmd, "--config")
+    std.sys.arg(mut cmd, cred_path)
+    std.sys.arg(mut cmd, "--mail-from")
+    std.sys.arg(mut cmd, from_addr)
+    std.sys.arg(mut cmd, "--mail-rcpt")
+    std.sys.arg(mut cmd, to_addr)
+    std.sys.arg(mut cmd, "--upload-file")
+    std.sys.arg(mut cmd, "-")
+
+    let child = std.sys.spawn_stdin(cmd) catch {
+        _ => fail .Deliver { message: "failed spawning curl for SMTP delivery" }
+    }
+    let write_ok = try {
+        child.write_all(std.bytes.of_str(mime).view_of())?
+        true
+    } catch {
+        _ => false
+    }
+    if !write_ok {
+        child.abort()
+        fail .Deliver { message: "failed piping email body to curl" }
+    }
+    child.close_stdin()
+
+    let out = child.close() catch {
+        _ => fail .Deliver { message: "failed completing SMTP send" }
+    }
+    let ok = match out.status {
+        .Code { code } => code == 0
+        _ => false
+    }
+    if !ok {
+        fail .Deliver { message: "SMTP delivery failed: ${clip_utf8(out.stderr.trim(), 500)}" }
+    }
+    to_addr
+}
+
+pub fn send_test_email(
+    cfg: AppConfig,
+    to_override: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { AdaError } {
+    let subject = "Test email from Ada (Blood)"
+    let body = """
+## SMTP is working!
+
+Ada (compiled natively in **Blood**) successfully connected to your SMTP server and rendered this Markdown email.
+
+- Config dir: `~/.config/ada`
+- State DB: `~/.local/share/ada/ada.db`
+"""
+    let html_body = render_markdown_email(subject, body)
+    send_email(cfg, to_override, subject, body, html_body)?
+}
+
+pub fn send_desktop_notification(
+    title: str,
+    body: str,
+    urgency: str,
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let notify_bin = find_in_path("notify-send") ?? ""
+    if notify_bin.is_empty() { return false }
+    let cmd = std.sys.command(notify_bin)
+    std.sys.arg(mut cmd, "-u")
+    std.sys.arg(mut cmd, urgency)
+    std.sys.arg(mut cmd, "-a")
+    std.sys.arg(mut cmd, "Ada")
+    std.sys.arg(mut cmd, title)
+    std.sys.arg(mut cmd, body)
+    let out = std.sys.Process.run_status(cmd) catch { _ => return false }
+    match out.status {
+        .Code { code } => code == 0
+        _ => false
+    }
+}
+
+pub fn deliver_digest(
+    cfg: AppConfig,
+    job: JobConfig,
+    subject: str,
+    markdown_body: str,
+    html_body: str,
+) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { AdaError } {
+    let delivered: Vec<str> = []
+    for channel in job.deliver.types {
+        let ch = channel.trim()
+        if ch.is_empty() || ch == "file" || ch == "none" {
+            delivered.push("file")
+        } else if ch == "email" {
+            let _ = send_email(cfg, job.deliver.to, subject, markdown_body, html_body)?
+            delivered.push("email")
+        } else if ch == "notify" {
+            let preview = clip_utf8(collapse_ws(markdown_body), 220)
+            let _ = send_desktop_notification(subject, preview, "normal")
+            delivered.push("notify")
+        } else if ch == "command" {
+            if job.deliver.command.trim().is_empty() {
+                fail .Config { message: "job '${job.id}' uses deliver type 'command' without deliver.command" }
+            }
+            let cmd = std.sys.shell_command(job.deliver.command)
+            std.sys.timeout(mut cmd, 60 * 1_000_000_000)
+            let child = std.sys.spawn_stdin(cmd) catch {
+                _ => fail .Deliver { message: "failed spawning deliver.command" }
+            }
+            let _ = try child.write_all(std.bytes.of_str(markdown_body).view_of())
+            child.close_stdin()
+            let out = child.close() catch {
+                _ => fail .Deliver { message: "failed waiting for deliver.command" }
+            }
+            let ok = match out.status { .Code { code } => code == 0, _ => false }
+            if !ok {
+                fail .Deliver { message: "deliver.command failed: ${clip_utf8(out.stderr.trim(), 400)}" }
+            }
+            delivered.push("command")
+        } else {
+            fail .Config { message: "unknown deliver type '$channel' in job '${job.id}'" }
+        }
+    }
+    delivered
+}

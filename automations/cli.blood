@@ -1,0 +1,379 @@
+namespace ada.auto
+
+priv fn println_out(s: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$s\n").view_of())
+}
+
+priv fn pad_right(s: str, width: u64) -> str {
+    if s.len() >= width { return s.clone() }
+    let out = s.clone()
+    for _i in 0..(width - s.len()) {
+        out.push(" ")
+    }
+    out
+}
+
+pub fn print_auto_usage() needs { std.sys.Stdio } {
+    println_out("""
+Usage: ada auto <command> [options]
+
+Commands:
+  list                       List configured jobs and their last runs
+  run <job_id> [flags]       Run a job immediately
+      --dry-run              Run without delivering or marking items digested
+      --no-deliver           Skip delivery, still update SQLite state
+      --skip-fetch           Reuse cached SQLite items (great for prompt tuning)
+      --print                Print generated Markdown digest to stdout
+      -v, --verbose          Print progress details to stderr
+  login [profile] [--url U]  Open Chromium to sign into a persistent profile (default: x)
+  set-cookies [profile]      Seed an X profile headlessly over SSH via auth_token + ct0 cookies
+  sync [--dry-run]           Generate and reload systemd --user timers
+  enable <job_id>            Enable a job in TOML and sync timers
+  disable <job_id>           Disable a job in TOML and sync timers
+  status [job_id]            Show job config, SQLite counts, and timer state
+  logs [job_id] [-n LIMIT]   Show recent run history from SQLite
+  test-email [--to ADDR]     Send a test email via configured SMTP
+""")
+}
+
+pub fn dispatch_auto_cli(
+    cfg: AppConfig,
+    args: Vec<str>,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { AdaError } {
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+        print_auto_usage()
+        return 0
+    }
+
+    let sub = args[0].clone()
+    let rest: Vec<str> = []
+    for i in 1..args.len() {
+        rest.push(args[i].clone())
+    }
+
+    match sub {
+        "list" => cmd_list(cfg)?
+        "run" => cmd_run(cfg, rest)?
+        "login" => cmd_login(cfg, rest)?
+        "set-cookies" => cmd_set_cookies(cfg, rest)?
+        "sync" => cmd_sync(cfg, rest)?
+        "enable" => cmd_toggle(cfg, rest, true)?
+        "disable" => cmd_toggle(cfg, rest, false)?
+        "status" => cmd_status(cfg, rest)?
+        "logs" => cmd_logs(cfg, rest)?
+        "test-email" => cmd_test_email(cfg, rest)?
+        _ => {
+            std.sys.Stdio.eprintln("Unknown command: ada auto $sub")
+            print_auto_usage()
+            2
+        }
+    }
+}
+
+priv fn cmd_list(cfg: AppConfig) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { AdaError } {
+    let jobs = load_all_jobs(cfg)?
+    if jobs.is_empty() {
+        println_out("No jobs found in ${cfg.jobs_dir()}. Run `ada init` to create a starter job.")
+        return 0
+    }
+    let timers = get_timer_statuses()
+    let db = open_db(cfg.db_path())?
+    defer bsqlite.Database.close(move db)
+
+    println_out("${pad_right("JOB ID", 22)} ${pad_right("STATE", 9)} ${pad_right("FETCH", 11)} ${pad_right("LAST RUN", 24)} SCHEDULE")
+    println_out("--------------------------------------------------------------------------------------------")
+    for job in jobs {
+        let state = if job.enabled { "enabled" } else { "disabled" }
+        let last_opt = db_get_last_run(mut db, job.id)?
+        let last_str = match last_opt {
+            .Some(r) => {
+                let when = clip_utf8(r.started_at.replace("T", " "), 16)
+                "${r.status} ($when)"
+            }
+            .None => "never"
+        }
+        let sched = if job.schedule.is_empty() { "(manual)" } else { std.text.join(job.schedule, ", ") }
+        let tmr_key = "${unit_prefix(job.id)}.timer"
+        let note = if !job.schedule.is_empty() && job.enabled && !timers.contains(tmr_key) {
+            " [unsynced]"
+        } else {
+            ""
+        }
+        println_out("${pad_right(job.id, 22)} ${pad_right(state, 9)} ${pad_right(job.fetch.kind, 11)} ${pad_right(last_str, 24)} $sched$note")
+    }
+    0
+}
+
+priv fn cmd_run(
+    cfg: AppConfig,
+    args: Vec<str>,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { AdaError } {
+    let job_id: str = ""
+    let opts = RunOptions {}
+    let print_output: bool = false
+
+    for a in args {
+        match a {
+            "--dry-run" => opts.dry_run = true
+            "--no-deliver" => opts.no_deliver = true
+            "--skip-fetch" => opts.skip_fetch = true
+            "--print" => print_output = true
+            "-v" | "--verbose" => opts.verbose = true
+            "-h" | "--help" => {
+                print_auto_usage()
+                return 0
+            }
+            _ => {
+                if a.starts_with("-") {
+                    fail .Config { message: "unknown flag for `ada auto run`: $a" }
+                }
+                if job_id.is_empty() { job_id = a.clone() }
+            }
+        }
+    }
+    if job_id.is_empty() {
+        fail .Config { message: "missing <job_id>. Usage: ada auto run <job_id>" }
+    }
+
+    let job = load_job(cfg, job_id)?
+    let res = run_job(cfg, job, opts)?
+    println_out(
+        "[${res.job_id}] run #${res.run_id}: ${res.status} (fetched=${res.items_fetched}, new=${res.items_new}, used=${res.items_used}, agent=${res.agy_duration_ms}ms, delivered=${res.delivered})"
+    )
+    if !res.output_md_path.is_empty() {
+        println_out("Saved digest: ${res.output_md_path}")
+        if print_output {
+            let content = std.sys.Fs.read_text(res.output_md_path) ?? ""
+            println_out("\n$content")
+        }
+    } else if !res.summary_preview.is_empty() {
+        println_out(res.summary_preview)
+    }
+    0
+}
+
+priv fn cmd_login(cfg: AppConfig, args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { AdaError } {
+    let profile: str = "x"
+    let url: str = "https://x.com/i/flow/login"
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--url" && i + 1 < args.len() {
+            url = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if !a.starts_with("-") {
+            profile = a
+        }
+        i += 1
+    }
+    launch_login_browser(cfg, profile, url)?
+    0
+}
+
+priv fn read_two_lines_stdin() -> (str, str) needs { std.sys.Stdio } fails { AdaError } {
+    let lines: Vec<str> = []
+    let cur = std.bytes.Bytes.with_capacity(256)
+    let tmp = std.bytes.Bytes.with_capacity(1024)
+    let prompted_second: bool = false
+
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("auth_token: ").view_of())
+
+    while lines.len() < 2 {
+        tmp.clear()
+        let n = std.sys.Stdio.read_in(mut tmp) catch {
+            std.sys.IoError { .. } => fail .Io { message: "failed reading from stdin" }
+        }
+        if n == 0 {
+            if !cur.is_empty() {
+                let s = cur.to_str() catch { _ => fail .Config { message: "stdin contained invalid UTF-8" } }
+                lines.push(s.trim())
+            }
+            break
+        }
+        let chunk = tmp.view_of()
+        for b in chunk {
+            if b == '\n' {
+                let s = cur.to_str() catch { _ => fail .Config { message: "stdin contained invalid UTF-8" } }
+                lines.push(s.trim())
+                cur.clear()
+                if lines.len() >= 2 { break }
+            } else if b != '\r' {
+                cur.push_byte(b)
+            }
+        }
+        if lines.len() == 1 && !prompted_second {
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str("ct0: ").view_of())
+            prompted_second = true
+        }
+    }
+
+    let first = if !lines.is_empty() { lines[0].clone() } else { "" }
+    let second = if lines.len() >= 2 { lines[1].clone() } else { "" }
+    (move first, move second)
+}
+
+priv fn cmd_set_cookies(
+    cfg: AppConfig,
+    args: Vec<str>,
+) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { AdaError } {
+    let profile: str = "x"
+    for a in args {
+        if !a.starts_with("-") {
+            profile = a.clone()
+            break
+        }
+    }
+
+    let auth_token = std.sys.Env.var("X_AUTH_TOKEN") ?? ""
+    let ct0 = std.sys.Env.var("X_CT0") ?? ""
+
+    if auth_token.is_empty() || ct0.is_empty() {
+        println_out("Copy `auth_token` and `ct0` from your logged-in X.com tab:")
+        println_out("  DevTools -> Application -> Cookies -> https://x.com")
+        println_out("")
+        let (a, c) = read_two_lines_stdin()?
+        auth_token = move a
+        ct0 = move c
+    }
+
+    seed_x_cookies(cfg, profile, auth_token, ct0)?
+    0
+}
+
+priv fn cmd_sync(cfg: AppConfig, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { AdaError } {
+    let dry_run = args.contains("--dry-run")
+    let jobs = load_all_jobs(cfg)?
+    let report = sync_systemd_timers(cfg, jobs, .None, dry_run, true)?
+    let prefix = if dry_run { "[dry-run] " } else { "" }
+    println_out("${prefix}Synced ${report.written.len()} timer(s).")
+    if !report.enabled.is_empty() {
+        println_out("  Enabled:  ${std.text.join(report.enabled, ", ")}")
+    }
+    if !report.disabled.is_empty() {
+        println_out("  Disabled: ${std.text.join(report.disabled, ", ")}")
+    }
+    if !report.removed.is_empty() {
+        println_out("  Removed:  ${std.text.join(report.removed, ", ")}")
+    }
+    for w in report.warnings {
+        std.sys.Stdio.eprintln("  Warning: $w")
+    }
+    0
+}
+
+priv fn cmd_toggle(cfg: AppConfig, args: Vec<str>, enabled: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { AdaError } {
+    let job_id: str = ""
+    let no_sync: bool = false
+    for a in args {
+        if a == "--no-sync" {
+            no_sync = true
+        } else if !a.starts_with("-") && job_id.is_empty() {
+            job_id = a.clone()
+        }
+    }
+    if job_id.is_empty() {
+        fail .Config { message: "missing <job_id>" }
+    }
+    let job = load_job(cfg, job_id)?
+    set_job_enabled_in_file(job.path, enabled)?
+    println_out("Set ${job.id} enabled=$enabled in ${job.path}")
+    if !no_sync {
+        let jobs = load_all_jobs(cfg)?
+        let report = sync_systemd_timers(cfg, jobs, .None, false, true)?
+        for w in report.warnings {
+            std.sys.Stdio.eprintln("Warning: $w")
+        }
+    }
+    0
+}
+
+priv fn cmd_status(cfg: AppConfig, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { AdaError } {
+    let jobs: Vec<JobConfig> = if !args.is_empty() && !args[0].starts_with("-") {
+        [load_job(cfg, args[0])?]
+    } else {
+        load_all_jobs(cfg)?
+    }
+    let timers = get_timer_statuses()
+    let db = open_db(cfg.db_path())?
+    defer bsqlite.Database.close(move db)
+
+    for job in jobs {
+        let (total, pending) = db_count_items(mut db, job.id)?
+        let last = db_get_last_run(mut db, job.id)?
+        let tmr_key = "${unit_prefix(job.id)}.timer"
+        println_out("Job: ${job.id} (${job.name})")
+        println_out("  Config:   ${job.path}")
+        println_out("  Enabled:  ${job.enabled}")
+        let sched = if job.schedule.is_empty() { "(manual)" } else { std.text.join(job.schedule, ", ") }
+        println_out("  Schedule: $sched")
+        println_out("  Items DB: $total total, $pending undigested")
+        match last {
+            .Some(r) => {
+                println_out("  Last run: #${r.id} ${r.status} at ${r.started_at} (new=${r.items_new}, used=${r.items_used})")
+                if !r.error.is_empty() { println_out("  Last err: ${r.error}") }
+            }
+            .None => println_out("  Last run: never")
+        }
+        if timers.get_view(tmr_key) is .Some(raw) {
+            println_out("  Timer:    $raw")
+        } else {
+            println_out("  Timer:    not active (run `ada auto sync`)")
+        }
+        println_out("")
+    }
+    0
+}
+
+priv fn cmd_logs(cfg: AppConfig, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { AdaError } {
+    let job_id_opt: Option<str> = .None
+    let limit: u64 = 10
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        if (a == "-n" || a == "--limit") && i + 1 < args.len() {
+            limit = std.num.parse_u64(args[i + 1]) catch { _ => 10 }
+            i += 2
+            continue
+        }
+        if !a.starts_with("-") && job_id_opt.is_none() {
+            job_id_opt = .Some(a)
+        }
+        i += 1
+    }
+
+    let db = open_db(cfg.db_path())?
+    defer bsqlite.Database.close(move db)
+
+    let runs = db_get_recent_runs(mut db, job_id_opt, limit)?
+    if runs.is_empty() {
+        println_out("No runs recorded yet.")
+        return 0
+    }
+    for r in runs {
+        let started = clip_utf8(r.started_at.replace("T", " "), 19)
+        println_out(
+            "#${r.id} [${r.job_id}] ${pad_right(r.status, 8)} $started  fetched=${r.items_fetched} new=${r.items_new} used=${r.items_used} agent=${r.agy_duration_ms}ms"
+        )
+        if !r.output_md_path.is_empty() { println_out("    digest: ${r.output_md_path}") }
+        if !r.error.is_empty() { println_out("    error:  ${r.error}") }
+    }
+    0
+}
+
+pub fn cmd_test_email(cfg: AppConfig, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { AdaError } {
+    let to_addr: str = ""
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--to" && i + 1 < args.len() {
+            to_addr = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    let sent_to = send_test_email(cfg, to_addr)?
+    println_out("Sent test email successfully to $sent_to.")
+    0
+}

@@ -1,0 +1,110 @@
+namespace ada
+
+const ADA_VERSION: str = "0.1.0"
+
+priv fn println_out(s: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$s\n").view_of())
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    println_out("""
+Ada $ADA_VERSION — personal local AI assistant (written in Blood)
+
+Usage: ada [--config-dir DIR] [--data-dir DIR] <command> [args...]
+
+Commands:
+  init [--force]            Initialize ~/.config/ada, starter jobs, and SQLite DB
+  test-email [--to ADDR]    Send a test email via configured SMTP
+  auto <subcommand>         Manage timed automations (`ada auto --help`)
+  mail <subcommand>         Manage inbox triage & cleanup (`ada mail --help`)
+  --version                 Show Ada version
+""")
+}
+
+priv fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { ada.auto.AdaError } {
+    let config_dir_opt: Option<str> = .None
+    let data_dir_opt: Option<str> = .None
+    let pos: Vec<str> = []
+
+    let i: u64 = 0
+    while i < raw_args.len() {
+        let a = raw_args[i].clone()
+        if pos.is_empty() {
+            if a == "--version" || a == "-V" {
+                println_out("ada $ADA_VERSION (blood)")
+                return 0
+            }
+            if a == "-h" || a == "--help" || a == "help" {
+                print_usage()
+                return 0
+            }
+            if a == "--config-dir" && i + 1 < raw_args.len() {
+                config_dir_opt = .Some(raw_args[i + 1].clone())
+                i += 2
+                continue
+            }
+            if a == "--data-dir" && i + 1 < raw_args.len() {
+                data_dir_opt = .Some(raw_args[i + 1].clone())
+                i += 2
+                continue
+            }
+        }
+        pos.push(move a)
+        i += 1
+    }
+
+    if pos.is_empty() {
+        print_usage()
+        return 0
+    }
+
+    let cfg = ada.auto.load_app_config(config_dir_opt, data_dir_opt)?
+    let cmd = pos[0].clone()
+    let rest: Vec<str> = []
+    for k in 1..pos.len() {
+        rest.push(pos[k].clone())
+    }
+
+    match cmd {
+        "init" => {
+            let force = rest.contains("--force")
+            let created = ada.auto.init_config_dir(cfg, force)?
+            let db = ada.auto.open_db(cfg.db_path())?
+            bsqlite.Database.close(move db)
+
+            if !created.is_empty() {
+                println_out("Created Ada starter files:")
+                for p in created { println_out("  - $p") }
+            } else {
+                println_out("Ada config already initialized at ${cfg.config_dir} (use --force to overwrite).")
+            }
+            println_out("State database ready: ${cfg.db_path()}")
+            println_out("")
+            println_out("Next steps:")
+            println_out("  1. Copy ${std.path.join(cfg.config_dir, ".env.example")} to ${std.path.join(cfg.config_dir, ".env")} (chmod 600) and fill in SMTP credentials.")
+            println_out("  2. Verify email with:       ada test-email")
+            println_out("  3. Sign into X.com once:    ada auto login x")
+            println_out("  4. Test the digest safely:  ada auto run x-ai-digest --dry-run --print --verbose")
+            println_out("  5. Enable twice-daily runs: ada auto sync")
+            0
+        }
+        "test-email" => ada.auto.cmd_test_email(cfg, rest)?
+        "auto" => ada.auto.dispatch_auto_cli(cfg, rest)?
+        "mail" => ada.mail.dispatch_mail_cli(cfg, rest)?
+        _ => {
+            std.sys.Stdio.eprintln("Unknown command: ada $cmd")
+            print_usage()
+            2
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let args = std.os.args()
+    run_cli(args) catch {
+        err => {
+            std.sys.Stdio.eprintln("Error: ${err.describe()}")
+            1
+        }
+    }
+}

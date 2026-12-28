@@ -1,0 +1,509 @@
+namespace ada.mail
+
+const MAIL_MANAGED_MARKER: str = "# Managed by ada (ada mail sync)"
+
+priv fn println_out(s: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$s\n").view_of())
+}
+
+priv fn pad_right(s: str, width: u64) -> str {
+    if s.len() >= width { return s.clone() }
+    let out = s.clone()
+    for _i in 0..(width - s.len()) { out.push(" ") }
+    out
+}
+
+pub fn print_mail_usage() needs { std.sys.Stdio } {
+    println_out("""
+Usage: ada mail <command> [options]
+
+Commands:
+  init [--force]                         Create ~/.config/ada/mail.toml starter config
+  accounts                               List configured mail accounts
+  scan <account> [--limit N] [-v]        Scan INBOX headers into SQLite & show top senders
+  analyze <account> [--top N] [--apply]  Use agy to classify top unknown senders into rules
+  clean <account> [--dry-run] [-v]       Apply deterministic rules to archive INBOX backlog
+  triage <account> [--dry-run] [-n N] [-v]  Run two-tier triage (rules + agy for unknown mail)
+  rules <account> [allow|block|remove] [email|domain]
+                                         List or manage per-account sender/domain rules
+  log <account> [-n LIMIT]               Show recent triage audit log from SQLite
+  undo <account> <action_id>             Restore an archived message back to INBOX
+  sync [--dry-run]                       Generate & enable 3-hour systemd --user timers
+""")
+}
+
+pub fn dispatch_mail_cli(
+    cfg: ada.auto.AppConfig,
+    args: Vec<str>,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { ada.auto.AdaError } {
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+        print_mail_usage()
+        return 0
+    }
+    let sub = args[0].clone()
+    let rest: Vec<str> = []
+    for i in 1..args.len() { rest.push(args[i].clone()) }
+
+    match sub {
+        "init" => cmd_mail_init(cfg, rest)?
+        "accounts" => cmd_mail_accounts(cfg)?
+        "scan" => cmd_mail_scan(cfg, rest)?
+        "analyze" => cmd_mail_analyze(cfg, rest)?
+        "clean" => cmd_mail_clean(cfg, rest)?
+        "triage" => cmd_mail_triage(cfg, rest)?
+        "rules" => cmd_mail_rules(cfg, rest)?
+        "log" => cmd_mail_log(cfg, rest)?
+        "undo" => cmd_mail_undo(cfg, rest)?
+        "sync" => cmd_mail_sync(cfg, rest)?
+        _ => {
+            std.sys.Stdio.eprintln("Unknown command: ada mail $sub")
+            print_mail_usage()
+            2
+        }
+    }
+}
+
+priv fn cmd_mail_init(cfg: ada.auto.AppConfig, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { ada.auto.AdaError } {
+    let force = args.contains("--force")
+    if init_mail_config(cfg, force)? is .Some(p) {
+        println_out("Created mail config: $p")
+    } else {
+        println_out("Mail config already exists: ${mail_config_path(cfg)} (use --force to overwrite).")
+    }
+    let db = open_mail_db(cfg.db_path())?
+    bsqlite.Database.close(move db)
+    println_out("\nNext steps:")
+    println_out("  1. Scan your inbox headers:        ada mail scan personal -v")
+    println_out("  2. Analyze top senders with agy:   ada mail analyze personal --top 100 -v")
+    println_out("  3. Save approved rules:            ada mail analyze personal --top 100 --apply -v")
+    println_out("  4. Preview backlog cleanup:        ada mail clean personal --dry-run")
+    println_out("  5. Archive matched backlog:        ada mail clean personal -v")
+    println_out("  6. Enable 3-hour triage timer:     ada mail sync")
+    0
+}
+
+priv fn cmd_mail_accounts(cfg: ada.auto.AppConfig) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { ada.auto.AdaError } {
+    let mcfg = load_mail_config(cfg)?
+    if mcfg.accounts.is_empty() {
+        println_out("No mail accounts configured. Run `ada mail init`.")
+        return 0
+    }
+    println_out("${pad_right("ACCOUNT", 14)} ${pad_right("STATE", 9)} ${pad_right("BACKEND", 8)} ${pad_right("USER", 28)} SCHEDULE")
+    println_out("----------------------------------------------------------------------------------")
+    for acc in mcfg.accounts {
+        let state = if acc.enabled { "enabled" } else { "disabled" }
+        let sched = if acc.schedule.is_empty() { "(manual)" } else { std.text.join(acc.schedule, ", ") }
+        println_out("${pad_right(acc.id, 14)} ${pad_right(state, 9)} ${pad_right(acc.backend, 8)} ${pad_right(acc.username, 28)} $sched")
+    }
+    0
+}
+
+priv fn cmd_mail_scan(cfg: ada.auto.AppConfig, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { ada.auto.AdaError } {
+    let account_id: str = "personal"
+    let limit_opt: Option<u64> = .None
+    let verbose: bool = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--limit" && i + 1 < args.len() {
+            let parsed: Option<u64> = try std.num.parse_u64(args[i + 1])
+            limit_opt = parsed
+            i += 2
+            continue
+        }
+        if a == "-v" || a == "--verbose" {
+            verbose = true
+        } else if !a.starts_with("-") {
+            account_id = a.clone()
+        }
+        i += 1
+    }
+
+    let acc = load_mail_account(cfg, account_id)?
+    let db = open_mail_db(cfg.db_path())?
+    defer bsqlite.Database.close(move db)
+
+    let imap = ImapClient.connect(acc)?
+    let (total_inbox, fetched_new) = scan_inbox_with_client(mut imap, mut db, acc, limit_opt, verbose) catch {
+        e => {
+            ImapClient.close(move imap)
+            fail e
+        }
+    }
+    ImapClient.close(move imap)
+
+    let (cached_inbox, unique_senders) = mail_db_count_inbox(mut db, acc.id)?
+    println_out("[${acc.id}] INBOX total=$total_inbox, newly scanned=$fetched_new, cached_in_inbox=$cached_inbox, unique_senders=$unique_senders")
+    println_out("\nTop 30 senders in INBOX:")
+    let top = mail_db_top_senders(mut db, acc.id, 30)?
+    for s in top {
+        let unsub = if s.has_unsubscribe { " [unsub]" } else { "" }
+        let sample = if s.sample_subjects.is_empty() { "" } else { " — \"${ada.auto.clip_utf8(s.sample_subjects[0], 55)}\"" }
+        println_out("  ${pad_right(std.text.show(s.count), 5)} ${pad_right(s.from_email, 38)}$unsub$sample")
+    }
+    0
+}
+
+priv fn cmd_mail_analyze(cfg: ada.auto.AppConfig, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { ada.auto.AdaError } {
+    let account_id: str = "personal"
+    let top_n: u64 = 100
+    let apply_rules: bool = false
+    let verbose: bool = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--top" && i + 1 < args.len() {
+            let parsed: Option<u64> = try std.num.parse_u64(args[i + 1])
+            if parsed is .Some(n) && n > 0 { top_n = n }
+            i += 2
+            continue
+        }
+        if a == "--apply" {
+            apply_rules = true
+        } else if a == "-v" || a == "--verbose" {
+            verbose = true
+        } else if !a.starts_with("-") {
+            account_id = a.clone()
+        }
+        i += 1
+    }
+
+    let acc = load_mail_account(cfg, account_id)?
+    let proposals = analyze_top_senders(cfg, acc, top_n, apply_rules, verbose)?
+    if proposals.is_empty() {
+        println_out("[${acc.id}] No unclassified senders left in top $top_n. (Run `ada mail scan ${acc.id}` first if inbox isn't scanned yet.)")
+        return 0
+    }
+
+    let arch_msgs: i64 = 0
+    let arch_cnt: u64 = 0
+    let keep_cnt: u64 = 0
+    let rev_cnt: u64 = 0
+
+    for p in proposals {
+        if p.action == "archive" {
+            arch_cnt += 1
+            arch_msgs += p.count
+        } else if p.action == "keep" {
+            keep_cnt += 1
+        } else {
+            rev_cnt += 1
+        }
+        println_out(
+            "  ${pad_right(p.action, 8)} ${pad_right(std.text.show(p.count), 5)} ${pad_right(p.email, 38)} [${p.category}] ${p.reason}"
+        )
+    }
+    println_out("")
+    let mode = if apply_rules { "SAVED to ada.db" } else { "DRY-RUN (re-run with --apply to save rules)" }
+    println_out("Summary ($mode): archive=$arch_cnt senders ($arch_msgs msgs), keep=$keep_cnt senders, review=$rev_cnt senders")
+    0
+}
+
+priv fn cmd_mail_clean(cfg: ada.auto.AppConfig, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { ada.auto.AdaError } {
+    let account_id: str = "personal"
+    let dry_run: bool = false
+    let verbose: bool = false
+    for a in args {
+        if a == "--dry-run" {
+            dry_run = true
+        } else if a == "-v" || a == "--verbose" {
+            verbose = true
+        } else if !a.starts_with("-") {
+            account_id = a.clone()
+        }
+    }
+
+    let acc = load_mail_account(cfg, account_id)?
+    let (report, archived) = clean_inbox_backlog(cfg, acc, dry_run, verbose)?
+    let tag = if dry_run { "[dry-run] " } else { "" }
+    println_out("${tag}[${acc.id}] Backlog clean: scanned=${report.scanned}, archive=${report.archived}, keep=${report.kept}, unclassified=${report.unsure}")
+
+    if dry_run && !archived.is_empty() {
+        println_out("\nSample messages that would be silently archived (first 25):")
+        let show_n = if archived.len() < 25 { archived.len() } else { 25 }
+        for i in 0..show_n {
+            let m = archived[i].0
+            let d = archived[i].1
+            println_out("  [${d.category}/${d.rule_source}] ${pad_right(m.from_email, 34)} ${ada.auto.clip_utf8(m.subject, 55)}")
+        }
+    }
+    0
+}
+
+priv fn cmd_mail_triage(cfg: ada.auto.AppConfig, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { ada.auto.AdaError } {
+    let account_id: str = "personal"
+    let dry_run: bool = false
+    let verbose: bool = false
+    let limit_opt: Option<u64> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if (a == "-n" || a == "--limit") && i + 1 < args.len() {
+            let parsed: Option<u64> = try std.num.parse_u64(args[i + 1])
+            limit_opt = parsed
+            i += 2
+            continue
+        }
+        if a == "--dry-run" {
+            dry_run = true
+        } else if a == "-v" || a == "--verbose" {
+            verbose = true
+        } else if !a.starts_with("-") {
+            account_id = a.clone()
+        }
+        i += 1
+    }
+
+    let acc = load_mail_account(cfg, account_id)?
+    let (report, decisions) = triage_inbox(cfg, acc, dry_run, limit_opt, verbose)?
+    let tag = if dry_run { "[dry-run] " } else { "" }
+    println_out(
+        "${tag}[${acc.id}] Triage complete: scanned=${report.scanned}, archived=${report.archived}, kept=${report.kept}, unsure=${report.unsure}, llm=${report.llm_classified}, learned_rules=${report.rules_learned}"
+    )
+
+    if verbose || dry_run {
+        for pair in decisions {
+            let m = pair.0
+            let d = pair.1
+            println_out(
+                "  ${pad_right(d.action, 8)} [${pad_right(d.rule_source, 5)}/${d.category}] ${pad_right(m.from_email, 32)} ${ada.auto.clip_utf8(m.subject, 48)} — ${d.reason}"
+            )
+        }
+    }
+    0
+}
+
+priv fn cmd_mail_rules(cfg: ada.auto.AppConfig, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ada.auto.AdaError } {
+    if args.is_empty() {
+        fail .Config { message: "usage: ada mail rules <account> [allow|block|remove] [email|domain]" }
+    }
+    let account_id = args[0].clone()
+    let acc = load_mail_account(cfg, account_id)?
+    let db = open_mail_db(cfg.db_path())?
+    defer bsqlite.Database.close(move db)
+
+    if args.len() == 1 {
+        let rules = mail_db_list_rules(mut db, acc.id)?
+        if rules.is_empty() {
+            println_out("No saved DB rules for '${acc.id}'.")
+            return 0
+        }
+        for r in rules {
+            println_out(
+                "  ${pad_right(r.action, 8)} ${pad_right(r.pattern_type, 7)} ${pad_right(r.pattern, 38)} [${r.source}/${r.category}] ${r.reason}"
+            )
+        }
+        return 0
+    }
+
+    let verb = lower_ascii(args[1])
+    if args.len() < 3 {
+        fail .Config { message: "missing email or domain. Usage: ada mail rules ${acc.id} $verb <email|domain>" }
+    }
+    let pattern = lower_ascii(args[2].trim())
+    let ptype = if pattern.contains("@") { "email" } else { "domain" }
+
+    if verb == "allow" || verb == "keep" {
+        mail_db_upsert_rule(mut db, MailRule {
+            account_id: acc.id.clone()
+            pattern_type: ptype.clone()
+            pattern: pattern.clone()
+            action: "keep"
+            category: "vip"
+            source: "user"
+            reason: "manually allowed"
+        })?
+        println_out("Saved KEEP rule ($ptype): $pattern")
+        return 0
+    }
+    if verb == "block" || verb == "archive" {
+        mail_db_upsert_rule(mut db, MailRule {
+            account_id: acc.id.clone()
+            pattern_type: ptype.clone()
+            pattern: pattern.clone()
+            action: "archive"
+            category: "noise"
+            source: "user"
+            reason: "manually archived"
+        })?
+        println_out("Saved ARCHIVE rule ($ptype): $pattern")
+        return 0
+    }
+    if verb == "remove" || verb == "delete" {
+        let deleted = mail_db_delete_rule(mut db, acc.id, pattern)?
+        println_out("Removed $deleted rule(s) matching $pattern")
+        return 0
+    }
+    fail .Config { message: "unknown rules verb '$verb' (use allow, block, or remove)" }
+}
+
+priv fn cmd_mail_log(cfg: ada.auto.AppConfig, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { ada.auto.AdaError } {
+    let account_id: str = "personal"
+    let limit: u64 = 25
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if (a == "-n" || a == "--limit") && i + 1 < args.len() {
+            let parsed: Option<u64> = try std.num.parse_u64(args[i + 1])
+            if parsed is .Some(n) && n > 0 { limit = n }
+            i += 2
+            continue
+        }
+        if !a.starts_with("-") { account_id = a.clone() }
+        i += 1
+    }
+
+    let acc = load_mail_account(cfg, account_id)?
+    let db = open_mail_db(cfg.db_path())?
+    defer bsqlite.Database.close(move db)
+
+    let actions = mail_db_recent_actions(mut db, acc.id, limit)?
+    if actions.is_empty() {
+        println_out("No triage actions logged yet for '${acc.id}'.")
+        return 0
+    }
+    for r in actions {
+        let when = ada.auto.clip_utf8(r.acted_at.replace("T", " "), 16)
+        let undone = if r.undone_at.is_empty() { "" } else { " [UNDONE]" }
+        println_out(
+            "#${r.id} $when ${pad_right(r.action, 8)} [${r.rule_source}/${r.category}] ${pad_right(r.from_email, 32)} ${ada.auto.clip_utf8(r.subject, 45)} — ${r.reason}$undone"
+        )
+    }
+    0
+}
+
+priv fn cmd_mail_undo(cfg: ada.auto.AppConfig, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { ada.auto.AdaError } {
+    if args.len() < 2 {
+        fail .Config { message: "usage: ada mail undo <account> <action_id>" }
+    }
+    let acc = load_mail_account(cfg, args[0])?
+    let id_opt: Option<u64> = try std.num.parse_u64(args[1])
+    let .Some(aid_u64) = id_opt else {
+        fail .Config { message: "invalid action_id: ${args[1]}" }
+    }
+    let aid = aid_u64.to_i64()
+
+    let db = open_mail_db(cfg.db_path())?
+    defer bsqlite.Database.close(move db)
+
+    let act_opt = mail_db_get_action(mut db, acc.id, aid)?
+    let .Some(act) = act_opt else {
+        fail .Config { message: "action #$aid not found for account '${acc.id}'" }
+    }
+    if act.gm_msgid.is_empty() {
+        fail .Runtime { message: "action #$aid has no Gmail X-GM-MSGID recorded; cannot restore automatically" }
+    }
+
+    let imap = ImapClient.connect(acc)?
+    let restored = imap.unarchive_by_gm_msgid(acc.all_mail_mailbox, act.gm_msgid) catch {
+        e => {
+            ImapClient.close(move imap)
+            fail e
+        }
+    }
+    ImapClient.close(move imap)
+
+    if !restored {
+        fail .Runtime { message: "could not find message ${act.gm_msgid} in ${acc.all_mail_mailbox}" }
+    }
+    mail_db_mark_action_undone(mut db, aid)?
+    println_out("Restored #${act.id} (${act.from_email}: \"${act.subject}\") back to INBOX.")
+    0
+}
+
+priv fn cmd_mail_sync(cfg: ada.auto.AppConfig, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { ada.auto.AdaError } {
+    let dry_run = args.contains("--dry-run")
+    let mcfg = load_mail_config(cfg)?
+    let target_dir = ada.auto.default_systemd_user_dir()
+
+    if !dry_run {
+        std.sys.Fs.make_dir_all(target_dir) catch {
+            _ => fail .Io { message: "failed creating $target_dir" }
+        }
+    }
+
+    let ada_bin = std.path.join(ada.auto.home_dir(), ".local/bin/ada")
+    let runtime_path = "${std.path.join(ada.auto.home_dir(), ".local/bin")}:${std.path.join(ada.auto.home_dir(), ".blood/bin")}:${std.path.join(ada.auto.home_dir(), ".gemini/antigravity-cli/bin")}:/usr/local/bin:/usr/bin:/bin"
+    let home = ada.auto.home_dir()
+
+    let enabled_timers: Vec<str> = []
+    let disabled_timers: Vec<str> = []
+
+    for acc in mcfg.accounts {
+        if acc.schedule.is_empty() { continue }
+        let unit = "ada-mail-${acc.id}"
+        let svc = """
+$MAIL_MANAGED_MARKER
+[Unit]
+Description=Ada mail triage: ${acc.name} (${acc.id})
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=$ada_bin mail triage ${acc.id}
+Environment=PATH=$runtime_path
+Environment=ADA_CONFIG_DIR=${cfg.config_dir}
+Environment=ADA_DATA_DIR=${cfg.data_dir}
+WorkingDirectory=$home
+TimeoutStartSec=900
+"""
+        let cals: Vec<str> = []
+        for expr in acc.schedule { cals.push("OnCalendar=$expr") }
+        let tmr = """
+$MAIL_MANAGED_MARKER
+[Unit]
+Description=Schedule for Ada mail triage: ${acc.name} (${acc.id})
+
+[Timer]
+${std.text.join(cals, "\n")}
+Persistent=true
+RandomizedDelaySec=${acc.randomized_delay_sec}
+Unit=$unit.service
+
+[Install]
+WantedBy=timers.target
+"""
+        if !dry_run {
+            std.sys.write_text(std.path.join(target_dir, "$unit.service"), svc) catch {
+                _ => fail .Io { message: "failed writing $unit.service" }
+            }
+            std.sys.write_text(std.path.join(target_dir, "$unit.timer"), tmr) catch {
+                _ => fail .Io { message: "failed writing $unit.timer" }
+            }
+        }
+        if acc.enabled { enabled_timers.push("$unit.timer") } else { disabled_timers.push("$unit.timer") }
+    }
+
+    if !dry_run {
+        let systemctl = ada.auto.find_in_path("systemctl") ?? ""
+        if !systemctl.is_empty() {
+            let reload = std.sys.command(systemctl)
+            std.sys.arg(mut reload, "--user")
+            std.sys.arg(mut reload, "daemon-reload")
+            let _ = try std.sys.Process.run_status(reload)
+            for t in enabled_timers {
+                let c = std.sys.command(systemctl)
+                std.sys.arg(mut c, "--user")
+                std.sys.arg(mut c, "enable")
+                std.sys.arg(mut c, "--now")
+                std.sys.arg(mut c, t)
+                let _ = try std.sys.Process.run_status(c)
+            }
+            for t in disabled_timers {
+                let c = std.sys.command(systemctl)
+                std.sys.arg(mut c, "--user")
+                std.sys.arg(mut c, "disable")
+                std.sys.arg(mut c, "--now")
+                std.sys.arg(mut c, t)
+                let _ = try std.sys.Process.run_status(c)
+            }
+        }
+    }
+
+    let prefix = if dry_run { "[dry-run] " } else { "" }
+    println_out("${prefix}Synced ${enabled_timers.len() + disabled_timers.len()} mail timer(s).")
+    if !enabled_timers.is_empty() { println_out("  Enabled:  ${std.text.join(enabled_timers, ", ")}") }
+    if !disabled_timers.is_empty() { println_out("  Disabled: ${std.text.join(disabled_timers, ", ")}") }
+    0
+}

@@ -1,0 +1,502 @@
+namespace ada.mail
+
+pub fn open_mail_db(db_path: str) -> bsqlite.Database needs { std.sys.Fs } fails { ada.auto.AdaError } {
+    let db = ada.auto.open_db(db_path)?
+    init_mail_schema(mut db) catch {
+        e => {
+            bsqlite.Database.close(move db)
+            fail e
+        }
+    }
+    db
+}
+
+priv fn init_mail_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { ada.auto.AdaError } {
+    let stmts: Vec<str> = [
+        """
+CREATE TABLE IF NOT EXISTS mail_messages (
+    account_id TEXT NOT NULL,
+    uid INTEGER NOT NULL,
+    gm_msgid TEXT NOT NULL DEFAULT '',
+    gm_thrid TEXT NOT NULL DEFAULT '',
+    gm_labels TEXT NOT NULL DEFAULT '',
+    from_raw TEXT NOT NULL DEFAULT '',
+    from_email TEXT NOT NULL DEFAULT '',
+    from_domain TEXT NOT NULL DEFAULT '',
+    subject TEXT NOT NULL DEFAULT '',
+    date_raw TEXT NOT NULL DEFAULT '',
+    list_unsubscribe TEXT NOT NULL DEFAULT '',
+    auto_submitted TEXT NOT NULL DEFAULT '',
+    precedence TEXT NOT NULL DEFAULT '',
+    content_language TEXT NOT NULL DEFAULT '',
+    in_inbox INTEGER NOT NULL DEFAULT 1,
+    triage_status TEXT NOT NULL DEFAULT 'new',
+    scanned_at TEXT NOT NULL,
+    PRIMARY KEY (account_id, uid)
+)
+""",
+        "CREATE INDEX IF NOT EXISTS idx_mail_msg_sender ON mail_messages (account_id, in_inbox, from_email)",
+        "CREATE INDEX IF NOT EXISTS idx_mail_msg_status ON mail_messages (account_id, triage_status)",
+        """
+CREATE TABLE IF NOT EXISTS mail_rules (
+    account_id TEXT NOT NULL,
+    pattern_type TEXT NOT NULL,
+    pattern TEXT NOT NULL,
+    action TEXT NOT NULL,
+    category TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT 'user',
+    reason TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (account_id, pattern_type, pattern)
+)
+""",
+        """
+CREATE TABLE IF NOT EXISTS mail_actions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id TEXT NOT NULL,
+    uid INTEGER NOT NULL,
+    gm_msgid TEXT NOT NULL DEFAULT '',
+    from_email TEXT NOT NULL DEFAULT '',
+    subject TEXT NOT NULL DEFAULT '',
+    action TEXT NOT NULL,
+    category TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    rule_source TEXT NOT NULL DEFAULT '',
+    acted_at TEXT NOT NULL,
+    undone_at TEXT NOT NULL DEFAULT ''
+)
+""",
+        "CREATE INDEX IF NOT EXISTS idx_mail_actions_acc ON mail_actions (account_id, id DESC)",
+    ]
+    for sql in stmts {
+        let _ = db.exec(sql) catch {
+            _ => fail .Db { message: "failed initializing mail SQLite schema" }
+        }
+    }
+}
+
+pub fn mail_db_reset_inbox_flags(
+    mut db: bsqlite.Database,
+    account_id: str,
+) needs { std.sys.Fs } fails { ada.auto.AdaError } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(account_id)]
+    let _ = db.exec_params(
+        "UPDATE mail_messages SET in_inbox = 0 WHERE account_id = ?",
+        params.view_of(),
+    ) catch {
+        _ => fail .Db { message: "failed resetting in_inbox flags" }
+    }
+}
+
+pub fn mail_db_existing_uids(
+    mut db: bsqlite.Database,
+    account_id: str,
+) -> Set<u64> needs { std.sys.Fs } fails { ada.auto.AdaError } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(account_id)]
+    let rs = db.query_params(
+        "SELECT uid FROM mail_messages WHERE account_id = ?",
+        params.view_of(),
+    ) catch {
+        _ => fail .Db { message: "failed querying existing mail UIDs" }
+    }
+    let set: Set<u64> = Set.new()
+    for i in 0..rs.len() {
+        if rs.cell(i, 0) is .Some(v) {
+            if v.as_i64() is .Some(uid) && uid >= 0 {
+                let _ = set.insert(uid.to_u64())
+            }
+        }
+    }
+    set
+}
+
+pub fn mail_db_mark_in_inbox(
+    mut db: bsqlite.Database,
+    account_id: str,
+    uids: Vec<u64>,
+) needs { std.sys.Fs } fails { ada.auto.AdaError } {
+    for uid in uids {
+        let params: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(account_id),
+            bsqlite.OwnedVal.Int(uid.to_i64()),
+        ]
+        let _ = db.exec_params(
+            "UPDATE mail_messages SET in_inbox = 1 WHERE account_id = ? AND uid = ?",
+            params.view_of(),
+        ) catch {
+            _ => fail .Db { message: "failed marking uid $uid in_inbox" }
+        }
+    }
+}
+
+pub fn mail_db_upsert_messages(
+    mut db: bsqlite.Database,
+    account_id: str,
+    msgs: Vec<MailMessage>,
+) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { ada.auto.AdaError } {
+    let now = ada.auto.utc_now_iso()
+    let inserted: u64 = 0
+    for m in msgs {
+        let params: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(account_id),
+            bsqlite.OwnedVal.Int(m.uid.to_i64()),
+            bsqlite.OwnedVal.text(m.gm_msgid),
+            bsqlite.OwnedVal.text(m.gm_thrid),
+            bsqlite.OwnedVal.text(m.gm_labels),
+            bsqlite.OwnedVal.text(m.from_raw),
+            bsqlite.OwnedVal.text(m.from_email),
+            bsqlite.OwnedVal.text(m.from_domain),
+            bsqlite.OwnedVal.text(m.subject),
+            bsqlite.OwnedVal.text(m.date_raw),
+            bsqlite.OwnedVal.text(m.list_unsubscribe),
+            bsqlite.OwnedVal.text(m.auto_submitted),
+            bsqlite.OwnedVal.text(m.precedence),
+            bsqlite.OwnedVal.text(m.content_language),
+            bsqlite.OwnedVal.text(now),
+        ]
+        let changed = db.exec_params(
+            """
+INSERT INTO mail_messages (
+    account_id, uid, gm_msgid, gm_thrid, gm_labels, from_raw, from_email, from_domain,
+    subject, date_raw, list_unsubscribe, auto_submitted, precedence, content_language,
+    in_inbox, triage_status, scanned_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'new', ?)
+ON CONFLICT(account_id, uid) DO UPDATE SET
+    gm_labels = excluded.gm_labels,
+    in_inbox = 1,
+    scanned_at = excluded.scanned_at
+""",
+            params.view_of(),
+        ) catch {
+            _ => fail .Db { message: "failed upserting mail uid ${m.uid}" }
+        }
+        if changed > 0 { inserted += 1 }
+    }
+    inserted
+}
+
+pub fn mail_db_get_inbox_messages(
+    mut db: bsqlite.Database,
+    account_id: str,
+    only_new: bool,
+    limit: u64,
+) -> Vec<MailMessage> needs { std.sys.Fs } fails { ada.auto.AdaError } {
+    let sql = if only_new {
+        "SELECT uid, gm_msgid, gm_thrid, gm_labels, from_raw, from_email, from_domain, subject, date_raw, list_unsubscribe, auto_submitted, precedence, content_language FROM mail_messages WHERE account_id = ? AND in_inbox = 1 AND triage_status = 'new' ORDER BY uid DESC LIMIT ?"
+    } else {
+        "SELECT uid, gm_msgid, gm_thrid, gm_labels, from_raw, from_email, from_domain, subject, date_raw, list_unsubscribe, auto_submitted, precedence, content_language FROM mail_messages WHERE account_id = ? AND in_inbox = 1 ORDER BY uid DESC LIMIT ?"
+    }
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(account_id),
+        bsqlite.OwnedVal.Int(limit.to_i64()),
+    ]
+    let rs = db.query_params(sql, params.view_of()) catch {
+        _ => fail .Db { message: "failed querying inbox messages" }
+    }
+    let out: Vec<MailMessage> = []
+    for i in 0..rs.len() {
+        out.push(MailMessage {
+            uid: row_i64(rs, i, 0).to_u64()
+            gm_msgid: row_str(rs, i, 1)
+            gm_thrid: row_str(rs, i, 2)
+            gm_labels: row_str(rs, i, 3)
+            from_raw: row_str(rs, i, 4)
+            from_email: row_str(rs, i, 5)
+            from_domain: row_str(rs, i, 6)
+            subject: row_str(rs, i, 7)
+            date_raw: row_str(rs, i, 8)
+            list_unsubscribe: row_str(rs, i, 9)
+            auto_submitted: row_str(rs, i, 10)
+            precedence: row_str(rs, i, 11)
+            content_language: row_str(rs, i, 12)
+        })
+    }
+    out
+}
+
+pub fn mail_db_set_message_status(
+    mut db: bsqlite.Database,
+    account_id: str,
+    uid: u64,
+    status: str,
+    in_inbox: i64,
+) needs { std.sys.Fs } fails { ada.auto.AdaError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(status),
+        bsqlite.OwnedVal.Int(in_inbox),
+        bsqlite.OwnedVal.text(account_id),
+        bsqlite.OwnedVal.Int(uid.to_i64()),
+    ]
+    let _ = db.exec_params(
+        "UPDATE mail_messages SET triage_status = ?, in_inbox = ? WHERE account_id = ? AND uid = ?",
+        params.view_of(),
+    ) catch {
+        _ => fail .Db { message: "failed updating triage_status for uid $uid" }
+    }
+}
+
+pub fn mail_db_top_senders(
+    mut db: bsqlite.Database,
+    account_id: str,
+    limit: u64,
+) -> Vec<SenderSummary> needs { std.sys.Fs } fails { ada.auto.AdaError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(account_id),
+        bsqlite.OwnedVal.Int(limit.to_i64()),
+    ]
+    let rs = db.query_params(
+        """
+SELECT from_email, from_domain, COUNT(*) AS cnt,
+       MAX(CASE WHEN list_unsubscribe != '' THEN 1 ELSE 0 END) AS has_unsub
+  FROM mail_messages
+ WHERE account_id = ? AND in_inbox = 1 AND from_email != ''
+ GROUP BY from_email, from_domain
+ ORDER BY cnt DESC
+ LIMIT ?
+""",
+        params.view_of(),
+    ) catch {
+        _ => fail .Db { message: "failed grouping top senders" }
+    }
+
+    let out: Vec<SenderSummary> = []
+    for i in 0..rs.len() {
+        let email = row_str(rs, i, 0)
+        let domain = row_str(rs, i, 1)
+        let cnt = row_i64(rs, i, 2)
+        let has_unsub = row_i64(rs, i, 3) > 0
+
+        let sp: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(account_id),
+            bsqlite.OwnedVal.text(email),
+        ]
+        let srs = db.query_params(
+            "SELECT DISTINCT subject FROM mail_messages WHERE account_id = ? AND in_inbox = 1 AND from_email = ? AND subject != '' ORDER BY uid DESC LIMIT 3",
+            sp.view_of(),
+        ) catch {
+            _ => fail .Db { message: "failed querying sample subjects" }
+        }
+        let samples: Vec<str> = []
+        for j in 0..srs.len() {
+            samples.push(ada.auto.clip_utf8(row_str(srs, j, 0), 90))
+        }
+
+        out.push(SenderSummary {
+            from_email: move email
+            from_domain: move domain
+            count: cnt
+            has_unsubscribe: has_unsub
+            sample_subjects: move samples
+        })
+    }
+    out
+}
+
+pub fn mail_db_count_inbox(mut db: bsqlite.Database, account_id: str) -> (i64, i64) needs { std.sys.Fs } fails { ada.auto.AdaError } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(account_id)]
+    let rs = db.query_params(
+        "SELECT COUNT(*), COUNT(DISTINCT from_email) FROM mail_messages WHERE account_id = ? AND in_inbox = 1",
+        params.view_of(),
+    ) catch {
+        _ => fail .Db { message: "failed counting inbox messages" }
+    }
+    if rs.is_empty() { return (0, 0) }
+    (row_i64(rs, 0, 0), row_i64(rs, 0, 1))
+}
+
+// ---------------------------------------------------------------------------
+// Rules
+// ---------------------------------------------------------------------------
+
+pub fn mail_db_upsert_rule(
+    mut db: bsqlite.Database,
+    rule: MailRule,
+) needs { std.sys.Fs, std.sys.Clock } fails { ada.auto.AdaError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(rule.account_id),
+        bsqlite.OwnedVal.text(rule.pattern_type),
+        bsqlite.OwnedVal.text(rule.pattern),
+        bsqlite.OwnedVal.text(rule.action),
+        bsqlite.OwnedVal.text(rule.category),
+        bsqlite.OwnedVal.text(rule.source),
+        bsqlite.OwnedVal.text(rule.reason),
+        bsqlite.OwnedVal.text(ada.auto.utc_now_iso()),
+    ]
+    let _ = db.exec_params(
+        """
+INSERT INTO mail_rules (account_id, pattern_type, pattern, action, category, source, reason, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(account_id, pattern_type, pattern) DO UPDATE SET
+    action = excluded.action,
+    category = excluded.category,
+    source = excluded.source,
+    reason = excluded.reason,
+    updated_at = excluded.updated_at
+""",
+        params.view_of(),
+    ) catch {
+        _ => fail .Db { message: "failed saving mail rule ${rule.pattern}" }
+    }
+}
+
+pub fn mail_db_delete_rule(
+    mut db: bsqlite.Database,
+    account_id: str,
+    pattern: str,
+) -> i64 needs { std.sys.Fs } fails { ada.auto.AdaError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(account_id),
+        bsqlite.OwnedVal.text(pattern),
+    ]
+    db.exec_params(
+        "DELETE FROM mail_rules WHERE account_id = ? AND pattern = ?",
+        params.view_of(),
+    ) catch {
+        _ => fail .Db { message: "failed deleting mail rule $pattern" }
+    }
+}
+
+pub fn mail_db_list_rules(
+    mut db: bsqlite.Database,
+    account_id: str,
+) -> Vec<MailRule> needs { std.sys.Fs } fails { ada.auto.AdaError } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(account_id)]
+    let rs = db.query_params(
+        "SELECT account_id, pattern_type, pattern, action, category, source, reason FROM mail_rules WHERE account_id = ? ORDER BY action DESC, pattern_type ASC, pattern ASC",
+        params.view_of(),
+    ) catch {
+        _ => fail .Db { message: "failed listing mail rules" }
+    }
+    let out: Vec<MailRule> = []
+    for i in 0..rs.len() {
+        out.push(MailRule {
+            account_id: row_str(rs, i, 0)
+            pattern_type: row_str(rs, i, 1)
+            pattern: row_str(rs, i, 2)
+            action: row_str(rs, i, 3)
+            category: row_str(rs, i, 4)
+            source: row_str(rs, i, 5)
+            reason: row_str(rs, i, 6)
+        })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Audit log & undo
+// ---------------------------------------------------------------------------
+
+pub fn mail_db_log_action(
+    mut db: bsqlite.Database,
+    account_id: str,
+    msg: MailMessage,
+    decision: TriageDecision,
+) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { ada.auto.AdaError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(account_id),
+        bsqlite.OwnedVal.Int(msg.uid.to_i64()),
+        bsqlite.OwnedVal.text(msg.gm_msgid),
+        bsqlite.OwnedVal.text(msg.from_email),
+        bsqlite.OwnedVal.text(ada.auto.clip_utf8(msg.subject, 240)),
+        bsqlite.OwnedVal.text(decision.action),
+        bsqlite.OwnedVal.text(decision.category),
+        bsqlite.OwnedVal.text(ada.auto.clip_utf8(decision.reason, 300)),
+        bsqlite.OwnedVal.text(decision.rule_source),
+        bsqlite.OwnedVal.text(ada.auto.utc_now_iso()),
+    ]
+    let _ = db.exec_params(
+        """
+INSERT INTO mail_actions (account_id, uid, gm_msgid, from_email, subject, action, category, reason, rule_source, acted_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+""",
+        params.view_of(),
+    ) catch {
+        _ => fail .Db { message: "failed logging mail action for uid ${msg.uid}" }
+    }
+    db.last_insert_rowid()
+}
+
+pub fn mail_db_recent_actions(
+    mut db: bsqlite.Database,
+    account_id: str,
+    limit: u64,
+) -> Vec<MailActionRecord> needs { std.sys.Fs } fails { ada.auto.AdaError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(account_id),
+        bsqlite.OwnedVal.Int(limit.to_i64()),
+    ]
+    let rs = db.query_params(
+        "SELECT id, account_id, uid, gm_msgid, from_email, subject, action, category, reason, rule_source, acted_at, undone_at FROM mail_actions WHERE account_id = ? ORDER BY id DESC LIMIT ?",
+        params.view_of(),
+    ) catch {
+        _ => fail .Db { message: "failed querying mail actions" }
+    }
+    decode_actions(rs)
+}
+
+pub fn mail_db_get_action(
+    mut db: bsqlite.Database,
+    account_id: str,
+    action_id: i64,
+) -> Option<MailActionRecord> needs { std.sys.Fs } fails { ada.auto.AdaError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(account_id),
+        bsqlite.OwnedVal.Int(action_id),
+    ]
+    let rs = db.query_params(
+        "SELECT id, account_id, uid, gm_msgid, from_email, subject, action, category, reason, rule_source, acted_at, undone_at FROM mail_actions WHERE account_id = ? AND id = ?",
+        params.view_of(),
+    ) catch {
+        _ => fail .Db { message: "failed querying mail action #$action_id" }
+    }
+    let list = decode_actions(rs)
+    if list.is_empty() { return .None }
+    .Some(list[0].clone())
+}
+
+pub fn mail_db_mark_action_undone(
+    mut db: bsqlite.Database,
+    action_id: i64,
+) needs { std.sys.Fs, std.sys.Clock } fails { ada.auto.AdaError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(ada.auto.utc_now_iso()),
+        bsqlite.OwnedVal.Int(action_id),
+    ]
+    let _ = db.exec_params(
+        "UPDATE mail_actions SET undone_at = ? WHERE id = ?",
+        params.view_of(),
+    ) catch {
+        _ => fail .Db { message: "failed marking action #$action_id undone" }
+    }
+}
+
+priv fn decode_actions(rs: bsqlite.RowSet) -> Vec<MailActionRecord> {
+    let out: Vec<MailActionRecord> = []
+    for i in 0..rs.len() {
+        out.push(MailActionRecord {
+            id: row_i64(rs, i, 0)
+            account_id: row_str(rs, i, 1)
+            uid: row_i64(rs, i, 2)
+            gm_msgid: row_str(rs, i, 3)
+            from_email: row_str(rs, i, 4)
+            subject: row_str(rs, i, 5)
+            action: row_str(rs, i, 6)
+            category: row_str(rs, i, 7)
+            reason: row_str(rs, i, 8)
+            rule_source: row_str(rs, i, 9)
+            acted_at: row_str(rs, i, 10)
+            undone_at: row_str(rs, i, 11)
+        })
+    }
+    out
+}
+
+priv fn row_str(rs: bsqlite.RowSet, row: u64, col: u64) -> str {
+    if rs.cell(row, col) is .Some(v) { return v.as_str() ?? "" }
+    ""
+}
+
+priv fn row_i64(rs: bsqlite.RowSet, row: u64, col: u64) -> i64 {
+    if rs.cell(row, col) is .Some(v) { return v.as_i64() ?? 0 }
+    0
+}

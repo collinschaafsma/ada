@@ -1,0 +1,190 @@
+namespace ada.mail
+
+pub fn mail_config_path(cfg: ada.auto.AppConfig) -> str {
+    std.path.join(cfg.config_dir, "mail.toml")
+}
+
+pub fn starter_mail_toml() -> str {
+    """
+# Mail triage accounts for Ada (~/.config/ada/mail.toml).
+# Credentials come from ~/.config/ada/.env using $${VAR_NAME}.
+# By default, the `personal` account reuses SMTP_USERNAME / SMTP_PASSWORD (your Gmail App Password).
+
+[accounts.personal]
+name = "Personal Gmail"
+backend = "imap"
+enabled = true
+host = "imap.gmail.com"
+port = 993
+username = "$${SMTP_USERNAME}"
+password = "$${SMTP_PASSWORD}"
+inbox_mailbox = "INBOX"
+all_mail_mailbox = "[Gmail]/All Mail"
+archive_mode = "gmail_expunge" # Archives silently to All Mail (never deletes)
+
+# Runs every 3 hours via `ada mail sync`
+schedule = ["*-*-* 00/3:00:00"]
+randomized_delay_sec = 180
+
+batch_size = 25
+max_triage_per_run = 100
+auto_learn_rules = true
+effort = "low"
+
+# Misdirected Dutch mail filter (VIP senders/domains always override this)
+block_dutch = true
+block_tlds = [".nl"]
+
+# Senders & domains that Ada will NEVER auto-archive
+vip_senders = []
+vip_domains = []
+
+# Extra senders & domains to always archive without calling the LLM
+noise_senders = []
+noise_domains = []
+
+# Example Work account (Google Workspace — uncomment when ready):
+# [accounts.work]
+# name = "Work Email"
+# backend = "imap"
+# enabled = false
+# host = "imap.gmail.com"
+# port = 993
+# username = "$${WORK_EMAIL}"
+# password = "$${WORK_EMAIL_PASSWORD}"
+# schedule = ["*-*-* 00/3:00:00"]
+# block_dutch = false
+# block_tlds = []
+"""
+}
+
+pub fn init_mail_config(cfg: ada.auto.AppConfig, force: bool) -> Option<str> needs { std.sys.Fs } fails { ada.auto.AdaError } {
+    std.sys.Fs.make_dir_all(cfg.config_dir) catch {
+        _ => fail .Io { message: "failed creating ${cfg.config_dir}" }
+    }
+    let path = mail_config_path(cfg)
+    let exists = std.sys.Fs.exists(path) ?? false
+    if force || !exists {
+        std.sys.write_text(path, starter_mail_toml()) catch {
+            _ => fail .Io { message: "failed writing $path" }
+        }
+        return .Some(path)
+    }
+    .None
+}
+
+priv fn to_lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let bytes = std.bytes.of_str(s)
+    for b in bytes {
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn get_lower_str_list(tbl: toml.Value, key: str, dotenv: Map<str, str>) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    if tbl.get_array(key) is .Some(arr) {
+        for v in arr {
+            match v {
+                .Str { v: s } => {
+                    let item = to_lower_ascii(ada.auto.expand_env_str(s, dotenv).trim())
+                    if !item.is_empty() { out.push(move item) }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+priv fn get_str_list(tbl: toml.Value, key: str, dotenv: Map<str, str>) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    match tbl.get(key) {
+        .Some(.Str { v }) => {
+            let s = ada.auto.expand_env_str(v, dotenv).trim()
+            if !s.is_empty() { out.push(move s) }
+        }
+        .Some(.Array { items }) => {
+            for v in items {
+                match v {
+                    .Str { v: s } => {
+                        let item = ada.auto.expand_env_str(s, dotenv).trim()
+                        if !item.is_empty() { out.push(move item) }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+pub fn load_mail_config(cfg: ada.auto.AppConfig) -> MailConfig needs { std.sys.Env, std.sys.Fs } fails { ada.auto.AdaError } {
+    let path = mail_config_path(cfg)
+    if !(std.sys.Fs.exists(path) ?? false) {
+        return MailConfig {}
+    }
+    let text = std.sys.Fs.read_text(path) catch {
+        _ => fail .Io { message: "failed reading $path" }
+    }
+    let doc = toml.parse(text) catch {
+        _ => fail .Config { message: "failed parsing TOML in $path" }
+    }
+
+    let accounts: Vec<MailAccountConfig> = []
+    if doc.get_table("accounts") is .Some(.Table { entries }) {
+        for entry in entries {
+            let acc_id = entry.key.trim()
+            let tbl = entry.value
+            let acc = MailAccountConfig {
+                id: acc_id.clone()
+                name: tbl.get_str("name") ?? acc_id.clone()
+                backend: tbl.get_str("backend") ?? "imap"
+                enabled: tbl.get_bool("enabled") ?? true
+                host: ada.auto.expand_env_str(tbl.get_str("host") ?? "imap.gmail.com", cfg.env_overrides)
+                port: match tbl.get_int("port") { .Some(p) if p > 0 => p.to_u64(), _ => 993 }
+                username: ada.auto.expand_env_str(tbl.get_str("username") ?? "", cfg.env_overrides)
+                password: ada.auto.expand_env_str(tbl.get_str("password") ?? "", cfg.env_overrides)
+                inbox_mailbox: tbl.get_str("inbox_mailbox") ?? "INBOX"
+                all_mail_mailbox: tbl.get_str("all_mail_mailbox") ?? "[Gmail]/All Mail"
+                archive_mode: tbl.get_str("archive_mode") ?? "gmail_expunge"
+                schedule: get_str_list(tbl, "schedule", cfg.env_overrides)
+                randomized_delay_sec: match tbl.get_int("randomized_delay_sec") { .Some(v) if v >= 0 => v.to_u64(), _ => 180 }
+                batch_size: match tbl.get_int("batch_size") { .Some(v) if v > 0 => v.to_u64(), _ => 25 }
+                max_triage_per_run: match tbl.get_int("max_triage_per_run") { .Some(v) if v > 0 => v.to_u64(), _ => 100 }
+                auto_learn_rules: tbl.get_bool("auto_learn_rules") ?? true
+                block_dutch: tbl.get_bool("block_dutch") ?? false
+                block_tlds: get_lower_str_list(tbl, "block_tlds", cfg.env_overrides)
+                vip_senders: get_lower_str_list(tbl, "vip_senders", cfg.env_overrides)
+                vip_domains: get_lower_str_list(tbl, "vip_domains", cfg.env_overrides)
+                noise_senders: get_lower_str_list(tbl, "noise_senders", cfg.env_overrides)
+                noise_domains: get_lower_str_list(tbl, "noise_domains", cfg.env_overrides)
+                model: tbl.get_str("model") ?? ""
+                effort: tbl.get_str("effort") ?? "low"
+            }
+            accounts.push(move acc)
+        }
+    }
+    MailConfig { accounts: move accounts }
+}
+
+pub fn load_mail_account(
+    cfg: ada.auto.AppConfig,
+    account_id: str,
+) -> MailAccountConfig needs { std.sys.Env, std.sys.Fs } fails { ada.auto.AdaError } {
+    let mcfg = load_mail_config(cfg)?
+    for acc in move mcfg.accounts {
+        if acc.id == account_id {
+            return acc
+        }
+    }
+    fail .Config {
+        message: "mail account '$account_id' not found in ${mail_config_path(cfg)}. Run `ada mail init` first."
+    }
+}

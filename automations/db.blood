@@ -1,0 +1,353 @@
+namespace ada.auto
+
+pub fn utc_now_iso() -> str needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    let dt = std.time.utc(ts)
+    std.time.format_datetime_utc(dt)
+}
+
+pub fn open_db(db_path: str) -> bsqlite.Database needs { std.sys.Fs } fails { AdaError } {
+    let parent = std.path.parent(db_path) catch { std.NotFound => "" }
+    if !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent) catch {
+            std.sys.IoError { .. } => fail .Io { message: "failed creating db dir $parent" }
+        }
+    }
+    let db = bsqlite.Database.open_rw(db_path) catch {
+        _ => fail .Db { message: "failed to open SQLite database at $db_path" }
+    }
+    db.set_busy_timeout(std.time.millis(5000))
+    init_schema(mut db) catch {
+        e => {
+            bsqlite.Database.close(move db)
+            fail e
+        }
+    }
+    db
+}
+
+priv fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { AdaError } {
+    let stmts: Vec<str> = [
+        """
+CREATE TABLE IF NOT EXISTS runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    status TEXT NOT NULL,
+    items_fetched INTEGER NOT NULL DEFAULT 0,
+    items_new INTEGER NOT NULL DEFAULT 0,
+    items_used INTEGER NOT NULL DEFAULT 0,
+    agy_duration_ms INTEGER NOT NULL DEFAULT 0,
+    output_md_path TEXT,
+    output_html_path TEXT,
+    summary_preview TEXT,
+    error TEXT
+)
+""",
+        "CREATE INDEX IF NOT EXISTS idx_runs_job_started ON runs (job_id, started_at DESC)",
+        """
+CREATE TABLE IF NOT EXISTS items (
+    job_id TEXT NOT NULL,
+    item_key TEXT NOT NULL,
+    source TEXT NOT NULL,
+    author TEXT NOT NULL DEFAULT '',
+    url TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT '',
+    content_json TEXT NOT NULL,
+    first_seen_at TEXT NOT NULL,
+    digested_run_id INTEGER,
+    PRIMARY KEY (job_id, item_key)
+)
+""",
+        "CREATE INDEX IF NOT EXISTS idx_items_job_undigested ON items (job_id, digested_run_id, first_seen_at DESC)",
+        """
+CREATE TABLE IF NOT EXISTS kv (
+    job_id TEXT NOT NULL,
+    key TEXT NOT NULL,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (job_id, key)
+)
+""",
+    ]
+    for sql in stmts {
+        let _ = db.exec(sql) catch {
+            _ => fail .Db { message: "failed initializing SQLite schema" }
+        }
+    }
+}
+
+pub fn db_start_run(mut db: bsqlite.Database, job_id: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { AdaError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(job_id),
+        bsqlite.OwnedVal.text(utc_now_iso()),
+        bsqlite.OwnedVal.text("running"),
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO runs (job_id, started_at, status) VALUES (?, ?, ?)",
+        params.view_of(),
+    ) catch {
+        _ => fail .Db { message: "failed inserting run row for $job_id" }
+    }
+    db.last_insert_rowid()
+}
+
+pub fn db_finish_run(
+    mut db: bsqlite.Database,
+    run_id: i64,
+    status: str,
+    items_fetched: u64,
+    items_new: u64,
+    items_used: u64,
+    agy_duration_ms: u64,
+    output_md_path: str,
+    output_html_path: str,
+    summary_preview: str,
+    error: str,
+) needs { std.sys.Fs, std.sys.Clock } fails { AdaError } {
+    let preview_cut = clip_utf8(summary_preview, 500)
+    let err_cut = clip_utf8(error, 2000)
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(utc_now_iso()),
+        bsqlite.OwnedVal.text(status),
+        bsqlite.OwnedVal.Int(items_fetched.to_i64()),
+        bsqlite.OwnedVal.Int(items_new.to_i64()),
+        bsqlite.OwnedVal.Int(items_used.to_i64()),
+        bsqlite.OwnedVal.Int(agy_duration_ms.to_i64()),
+        bsqlite.OwnedVal.text(output_md_path),
+        bsqlite.OwnedVal.text(output_html_path),
+        bsqlite.OwnedVal.text(preview_cut),
+        bsqlite.OwnedVal.text(err_cut),
+        bsqlite.OwnedVal.Int(run_id),
+    ]
+    let _ = db.exec_params(
+        "UPDATE runs SET finished_at = ?, status = ?, items_fetched = ?, items_new = ?, items_used = ?, agy_duration_ms = ?, output_md_path = ?, output_html_path = ?, summary_preview = ?, error = ? WHERE id = ?",
+        params.view_of(),
+    ) catch {
+        _ => fail .Db { message: "failed updating run #$run_id" }
+    }
+}
+
+pub fn db_upsert_items(
+    mut db: bsqlite.Database,
+    job_id: str,
+    items: Vec<FetchedItem>,
+) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { AdaError } {
+    let now = utc_now_iso()
+    let new_count: u64 = 0
+    for item in items {
+        if item.item_key.is_empty() { continue }
+        let author = if !item.author_handle.is_empty() { item.author_handle.clone() } else { item.author.clone() }
+        let encoded = std.json.encode(item)
+        let params: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(job_id),
+            bsqlite.OwnedVal.text(item.item_key),
+            bsqlite.OwnedVal.text(item.source),
+            bsqlite.OwnedVal.text(author),
+            bsqlite.OwnedVal.text(item.url),
+            bsqlite.OwnedVal.text(item.created_at),
+            bsqlite.OwnedVal.text(encoded),
+            bsqlite.OwnedVal.text(now),
+        ]
+        let changed = db.exec_params(
+            "INSERT OR IGNORE INTO items (job_id, item_key, source, author, url, created_at, content_json, first_seen_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            params.view_of(),
+        ) catch {
+            _ => fail .Db { message: "failed upserting item ${item.item_key}" }
+        }
+        if changed > 0 { new_count += 1 }
+    }
+    new_count
+}
+
+priv fn decode_items_from_rows(rs: bsqlite.RowSet) -> Vec<FetchedItem> {
+    let out: Vec<FetchedItem> = []
+    for i in 0..rs.len() {
+        if rs.cell(i, 0) is .Some(val) {
+            if val.as_str() is .Some(raw) {
+                let decoded = std.json.decode<FetchedItem>(raw) catch { _ => continue }
+                out.push(move decoded)
+            }
+        }
+    }
+    out
+}
+
+pub fn db_get_undigested_items(
+    mut db: bsqlite.Database,
+    job_id: str,
+    limit: u64,
+) -> Vec<FetchedItem> needs { std.sys.Fs } fails { AdaError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(job_id),
+        bsqlite.OwnedVal.Int(limit.to_i64()),
+    ]
+    let rs = db.query_params(
+        "SELECT content_json FROM items WHERE job_id = ? AND digested_run_id IS NULL ORDER BY created_at DESC, first_seen_at DESC LIMIT ?",
+        params.view_of(),
+    ) catch {
+        _ => fail .Db { message: "failed querying undigested items for $job_id" }
+    }
+    decode_items_from_rows(rs)
+}
+
+pub fn db_get_recent_items(
+    mut db: bsqlite.Database,
+    job_id: str,
+    limit: u64,
+) -> Vec<FetchedItem> needs { std.sys.Fs } fails { AdaError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(job_id),
+        bsqlite.OwnedVal.Int(limit.to_i64()),
+    ]
+    let rs = db.query_params(
+        "SELECT content_json FROM items WHERE job_id = ? ORDER BY first_seen_at DESC, created_at DESC LIMIT ?",
+        params.view_of(),
+    ) catch {
+        _ => fail .Db { message: "failed querying recent items for $job_id" }
+    }
+    decode_items_from_rows(rs)
+}
+
+pub fn db_mark_items_digested(
+    mut db: bsqlite.Database,
+    job_id: str,
+    items: Vec<FetchedItem>,
+    run_id: i64,
+) needs { std.sys.Fs } fails { AdaError } {
+    for item in items {
+        let params: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.Int(run_id),
+            bsqlite.OwnedVal.text(job_id),
+            bsqlite.OwnedVal.text(item.item_key),
+        ]
+        let _ = db.exec_params(
+            "UPDATE items SET digested_run_id = ? WHERE job_id = ? AND item_key = ? AND digested_run_id IS NULL",
+            params.view_of(),
+        ) catch {
+            _ => fail .Db { message: "failed marking item ${item.item_key} digested" }
+        }
+    }
+}
+
+pub fn db_count_items(mut db: bsqlite.Database, job_id: str) -> (i64, i64) needs { std.sys.Fs } fails { AdaError } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(job_id)]
+    let rs = db.query_params(
+        "SELECT COUNT(*), COALESCE(SUM(CASE WHEN digested_run_id IS NULL THEN 1 ELSE 0 END), 0) FROM items WHERE job_id = ?",
+        params.view_of(),
+    ) catch {
+        _ => fail .Db { message: "failed counting items for $job_id" }
+    }
+    if rs.is_empty() { return (0, 0) }
+    let total = cell_i64(rs, 0, 0)
+    let pending = cell_i64(rs, 0, 1)
+    (total, pending)
+}
+
+pub fn db_get_kv(mut db: bsqlite.Database, job_id: str, key: str) -> Option<str> needs { std.sys.Fs } fails { AdaError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(job_id),
+        bsqlite.OwnedVal.text(key),
+    ]
+    let rs = db.query_params(
+        "SELECT value FROM kv WHERE job_id = ? AND key = ?",
+        params.view_of(),
+    ) catch {
+        _ => fail .Db { message: "failed reading kv $job_id/$key" }
+    }
+    if rs.is_empty() { return .None }
+    if rs.cell(0, 0) is .Some(v) { return v.as_str() }
+    .None
+}
+
+pub fn db_set_kv(mut db: bsqlite.Database, job_id: str, key: str, value: str) needs { std.sys.Fs, std.sys.Clock } fails { AdaError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(job_id),
+        bsqlite.OwnedVal.text(key),
+        bsqlite.OwnedVal.text(value),
+        bsqlite.OwnedVal.text(utc_now_iso()),
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO kv (job_id, key, value, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(job_id, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        params.view_of(),
+    ) catch {
+        _ => fail .Db { message: "failed writing kv $job_id/$key" }
+    }
+}
+
+priv fn cell_str(rs: bsqlite.RowSet, row: u64, col: u64) -> str {
+    if rs.cell(row, col) is .Some(v) {
+        return v.as_str() ?? ""
+    }
+    ""
+}
+
+priv fn cell_i64(rs: bsqlite.RowSet, row: u64, col: u64) -> i64 {
+    if rs.cell(row, col) is .Some(v) {
+        return v.as_i64() ?? 0
+    }
+    0
+}
+
+priv fn decode_runs(rs: bsqlite.RowSet) -> Vec<RunRecord> {
+    let out: Vec<RunRecord> = []
+    for i in 0..rs.len() {
+        out.push(RunRecord {
+            id: cell_i64(rs, i, 0)
+            job_id: cell_str(rs, i, 1)
+            started_at: cell_str(rs, i, 2)
+            finished_at: cell_str(rs, i, 3)
+            status: cell_str(rs, i, 4)
+            items_fetched: cell_i64(rs, i, 5)
+            items_new: cell_i64(rs, i, 6)
+            items_used: cell_i64(rs, i, 7)
+            agy_duration_ms: cell_i64(rs, i, 8)
+            output_md_path: cell_str(rs, i, 9)
+            output_html_path: cell_str(rs, i, 10)
+            summary_preview: cell_str(rs, i, 11)
+            error: cell_str(rs, i, 12)
+        })
+    }
+    out
+}
+
+pub fn db_get_recent_runs(
+    mut db: bsqlite.Database,
+    job_id_opt: Option<str>,
+    limit: u64,
+) -> Vec<RunRecord> needs { std.sys.Fs } fails { AdaError } {
+    let sql_with_job = "SELECT id, job_id, started_at, COALESCE(finished_at, ''), status, items_fetched, items_new, items_used, agy_duration_ms, COALESCE(output_md_path, ''), COALESCE(output_html_path, ''), COALESCE(summary_preview, ''), COALESCE(error, '') FROM runs WHERE job_id = ? ORDER BY id DESC LIMIT ?"
+    let sql_all = "SELECT id, job_id, started_at, COALESCE(finished_at, ''), status, items_fetched, items_new, items_used, agy_duration_ms, COALESCE(output_md_path, ''), COALESCE(output_html_path, ''), COALESCE(summary_preview, ''), COALESCE(error, '') FROM runs ORDER BY id DESC LIMIT ?"
+    let rs = match job_id_opt {
+        .Some(jid) => {
+            let params: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.text(jid),
+                bsqlite.OwnedVal.Int(limit.to_i64()),
+            ]
+            db.query_params(sql_with_job, params.view_of()) catch {
+                _ => fail .Db { message: "failed querying runs for $jid" }
+            }
+        }
+        .None => {
+            let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(limit.to_i64())]
+            db.query_params(sql_all, params.view_of()) catch {
+                _ => fail .Db { message: "failed querying recent runs" }
+            }
+        }
+    }
+    decode_runs(rs)
+}
+
+pub fn db_get_last_run(mut db: bsqlite.Database, job_id: str) -> Option<RunRecord> needs { std.sys.Fs } fails { AdaError } {
+    let runs = db_get_recent_runs(mut db, .Some(job_id.clone()), 1)?
+    if runs.is_empty() { return .None }
+    .Some(runs[0].clone())
+}
+
+pub fn clip_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let boundary = s.floor_char_boundary(max_bytes)
+    let cut: view str = s[0..boundary]
+    cut.to_owned()
+}

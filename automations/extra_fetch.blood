@@ -1,0 +1,321 @@
+namespace ada.auto
+
+/// Dispatch configured fetcher (`x_browser`, `rss`, `command`, `none`).
+pub fn run_fetcher(
+    cfg: AppConfig,
+    job: JobConfig,
+) -> FetchResult needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { AdaError } {
+    let kind = job.fetch.kind.trim()
+    if kind.is_empty() || kind == "none" {
+        return FetchResult {}
+    }
+    if kind == "x_browser" {
+        return fetch_x_browser(cfg, job)?
+    }
+    if kind == "rss" {
+        return fetch_rss(job)?
+    }
+    if kind == "command" {
+        return fetch_command(job)?
+    }
+    fail .Config { message: "unknown fetch.type '${job.fetch.kind}' in job '${job.id}'" }
+}
+
+priv fn strip_html_tags(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let in_tag: bool = false
+    let bytes = std.bytes.of_str(raw)
+    for b in bytes {
+        if b == '<' {
+            in_tag = true
+            out.push_byte(' ')
+        } else if b == '>' {
+            in_tag = false
+        } else if !in_tag {
+            out.push_byte(b)
+        }
+    }
+    let decoded = xml.decode(out.view_of())
+    collapse_ws(decoded)
+}
+
+pub fn collapse_ws(s: str) -> str {
+    let parts = s.split(" ")
+    let out: str = ""
+    let first: bool = true
+    for p in parts {
+        let lines = p.lines()
+        for l in lines {
+            let t = l.trim()
+            if t.is_empty() { continue }
+            if !first { out.push(" ") }
+            out.push(t)
+            first = false
+        }
+    }
+    out
+}
+
+/// Parse RSS 2.0 and Atom feeds using Blood's streaming `xml.Scanner`.
+pub fn parse_feed_xml(xml_bytes: [u8], source_name: str) -> Vec<FetchedItem> {
+    let sc = xml.Scanner.new()
+    sc.push(xml_bytes)
+    sc.finish()
+
+    let items: Vec<FetchedItem> = []
+    let in_item: bool = false
+    let current_tag: str = ""
+    let title: str = ""
+    let link: str = ""
+    let guid: str = ""
+    let desc: str = ""
+    let author: str = ""
+    let pub_date: str = ""
+
+    loop {
+        let step = sc.next() catch { _ => break }
+        match step {
+            .Token { token } => {
+                let buf = sc.buffer()
+                match token.kind {
+                    .StartTag => {
+                        if token.named(buf, "item") || token.named(buf, "entry") {
+                            in_item = true
+                            current_tag = ""
+                            title = ""
+                            link = ""
+                            guid = ""
+                            desc = ""
+                            author = ""
+                            pub_date = ""
+                        } else if in_item {
+                            if token.named(buf, "link") {
+                                if token.attr(buf, "href") is .Some(a) {
+                                    let href = a.value(buf).trim()
+                                    if !href.is_empty() && link.is_empty() { link = move href }
+                                }
+                            }
+                            current_tag = std.text.from_utf8_slice(token.local(buf)) ?? ""
+                        }
+                    }
+                    .EmptyTag => {
+                        if in_item && token.named(buf, "link") {
+                            if token.attr(buf, "href") is .Some(a) {
+                                let href = a.value(buf).trim()
+                                if !href.is_empty() && link.is_empty() { link = move href }
+                            }
+                        }
+                    }
+                    .EndTag => {
+                        if token.named(buf, "item") || token.named(buf, "entry") {
+                            in_item = false
+                            current_tag = ""
+                            let key = if !guid.is_empty() {
+                                guid.clone()
+                            } else if !link.is_empty() {
+                                link.clone()
+                            } else {
+                                title.clone()
+                            }
+                            let clean_desc = strip_html_tags(desc)
+                            let text = if !clean_desc.is_empty() {
+                                "$title\n$clean_desc"
+                            } else {
+                                title.clone()
+                            }
+                            if !key.is_empty() && !text.trim().is_empty() {
+                                items.push(FetchedItem {
+                                    item_key: "rss:$key"
+                                    source: source_name.clone()
+                                    text: clip_utf8(text.trim(), 1500)
+                                    author: author.trim()
+                                    url: link.trim()
+                                    created_at: parse_x_timestamp_iso(pub_date)
+                                })
+                            }
+                        } else if in_item {
+                            current_tag = ""
+                        }
+                    }
+                    .Text | .Cdata => {
+                        if in_item && !current_tag.is_empty() {
+                            let val = xml.decode(token.content(buf))
+                            match current_tag {
+                                "title" => title.push(val)
+                                "link" => if link.is_empty() { link.push(val) }
+                                "guid" | "id" => guid.push(val)
+                                "description" | "summary" | "content" => desc.push(val)
+                                "author" | "name" | "creator" => if author.is_empty() { author.push(val) }
+                                "pubDate" | "updated" | "published" => if pub_date.is_empty() { pub_date.push(val) }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            .NeedMore | .Eof => break
+        }
+    }
+    items
+}
+
+pub fn fetch_rss(job: JobConfig) -> FetchResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { AdaError } {
+    let curl = find_in_path("curl") ?? ""
+    if curl.is_empty() {
+        fail .Runtime { message: "curl not found in PATH for RSS fetching" }
+    }
+
+    let now_ts = std.sys.Clock.wall()
+    let cutoff_ns: i64 = if job.fetch.max_age_hours > 0 {
+        now_ts.ns - (job.fetch.max_age_hours.to_i64() * 3600 * 1_000_000_000)
+    } else {
+        0
+    }
+
+    let items: Vec<FetchedItem> = []
+    let warnings: Vec<str> = []
+
+    for feed in job.fetch.feeds {
+        let cmd = std.sys.command(curl)
+        std.sys.arg(mut cmd, "-fsSL")
+        std.sys.arg(mut cmd, "--max-time")
+        std.sys.arg(mut cmd, "20")
+        std.sys.arg(mut cmd, "-A")
+        std.sys.arg(mut cmd, "ada-rss-fetcher/0.1")
+        std.sys.arg(mut cmd, feed.url)
+
+        let out = std.sys.Process.run_status(cmd) catch {
+            _ => {
+                warnings.push("Failed spawning curl for RSS '${feed.name}'")
+                continue
+            }
+        }
+        let ok = match out.status {
+            .Code { code } => code == 0
+            _ => false
+        }
+        if !ok {
+            warnings.push("Failed fetching RSS '${feed.name}': ${out.stderr.trim()}")
+            continue
+        }
+        let parsed = parse_feed_xml(std.bytes.of_str(out.stdout).view_of(), feed.name)
+        for item in move parsed {
+            if cutoff_ns > 0 && !item.created_at.is_empty() {
+                if (try std.time.parse_rfc3339(item.created_at)) is .Ok(ts) {
+                    if ts.ns < cutoff_ns { continue }
+                }
+            }
+            items.push(move item)
+        }
+    }
+
+    items.sort_by { a, b =>
+        if a.created_at > b.created_at {
+            Ordering.Less
+        } else if a.created_at < b.created_at {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+    if job.fetch.max_items > 0 && items.len() > job.fetch.max_items {
+        items.truncate(job.fetch.max_items)
+    }
+    FetchResult { items: move items, warnings: move warnings }
+}
+
+/// Generic shell-command fetcher: stdout can be JSON array/object of items or plain text.
+pub fn fetch_command(job: JobConfig) -> FetchResult needs { std.sys.Env, std.sys.Process } fails { AdaError } {
+    let script = job.fetch.command.trim()
+    if script.is_empty() {
+        fail .Config { message: "job '${job.id}' uses fetch.type = 'command' without fetch.command" }
+    }
+    let cmd = std.sys.shell_command(script)
+    std.sys.timeout(mut cmd, 120 * 1_000_000_000)
+    let out = std.sys.Process.run_status(cmd) catch {
+        _ => fail .Runtime { message: "failed executing fetch.command for '${job.id}'" }
+    }
+    let ok = match out.status {
+        .Code { code } => code == 0
+        _ => false
+    }
+    if !ok {
+        fail .Runtime { message: "fetch.command failed: ${clip_utf8(out.stderr.trim(), 400)}" }
+    }
+    let raw = out.stdout.trim()
+    if raw.is_empty() { return FetchResult {} }
+
+    let doc = std.json.Doc.parse(raw) catch {
+        _ => {
+            let key_hash = fnv1a_hex(raw)
+            return FetchResult {
+                items: [FetchedItem {
+                    item_key: "cmd:$key_hash"
+                    source: job.name.clone()
+                    text: move raw
+                }]
+            }
+        }
+    }
+
+    let root = doc.root()
+    let items: Vec<FetchedItem> = []
+    if root.is_array() {
+        let it = root.elems()
+        while it.next(root) is .Some(n) {
+            if parse_cmd_json_item(n, job.name) is .Some(item) {
+                items.push(move item)
+            }
+        }
+    } else if root.is_object() {
+        if parse_cmd_json_item(root, job.name) is .Some(item) {
+            items.push(move item)
+        }
+    }
+    FetchResult { items: move items }
+}
+
+priv fn parse_cmd_json_item(n: std.json.DocNode, default_source: str) -> Option<FetchedItem> {
+    let text = match n.get("text") {
+        .Some(v) => v.as_str() ?? ""
+        .None => match n.get("content") {
+            .Some(v) => v.as_str() ?? ""
+            .None => ""
+        }
+    }
+    if text.trim().is_empty() { return .None }
+    let key = match n.get("item_key") {
+        .Some(v) => v.as_str() ?? ""
+        .None => match n.get("id") {
+            .Some(v) => v.as_str() ?? ""
+            .None => ""
+        }
+    }
+    let final_key = if key.is_empty() { "cmd:${fnv1a_hex(text)}" } else { move key }
+    let source = match n.get("source") { .Some(v) => v.as_str() ?? default_source.clone(), .None => default_source.clone() }
+    let author = match n.get("author") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let handle = match n.get("author_handle") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let url = match n.get("url") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let created_at = match n.get("created_at") { .Some(v) => v.as_str() ?? "", .None => "" }
+    .Some(FetchedItem {
+        item_key: move final_key
+        source: move source
+        text: text.trim()
+        author: move author
+        author_handle: move handle
+        url: move url
+        created_at: move created_at
+    })
+}
+
+@overflow(wrap)
+pub fn fnv1a_hex(s: str) -> str {
+    let h: u64 = 14695981039346656037
+    let bytes = std.bytes.of_str(s)
+    for b in bytes {
+        h ^= b.to_u64()
+        h *= 1099511628211
+    }
+    std.text.show(h)
+}

@@ -1,0 +1,115 @@
+namespace ada.mail
+
+test "parse IMAP headers and decode RFC 2047 subjects" {
+    let raw = "* 1 FETCH (UID 42 X-GM-MSGID 178901234567 X-GM-THRID 178901234567 X-GM-LABELS (\"\\\\Inbox\") BODY[HEADER.FIELDS (FROM SUBJECT DATE LIST-UNSUBSCRIBE AUTO-SUBMITTED PRECEDENCE CONTENT-LANGUAGE)] {210}\nFrom: =?UTF-8?Q?Belastingdienst_NL?= <noreply@belastingdienst.nl>\nSubject: =?UTF-8?B?VXd5IGFhbmJvZCA1MCUgZ3JhdGlz?=\nList-Unsubscribe: <mailto:unsub@belastingdienst.nl>\nContent-Language: nl-NL\n)\n"
+
+    let msgs = parse_imap_fetch_headers(raw)
+    assert msgs.len() == 1
+    assert msgs[0].uid == 42
+    assert msgs[0].gm_msgid == "178901234567"
+    assert msgs[0].from_email == "noreply@belastingdienst.nl"
+    assert msgs[0].from_domain == "belastingdienst.nl"
+    assert msgs[0].subject == "Uwy aanbod 50% gratis"
+    assert !msgs[0].list_unsubscribe.is_empty()
+    assert msgs[0].content_language == "nl-nl"
+}
+
+test "deterministic triage precedence (VIP overrides .nl TLD and noise)" {
+    let acc = MailAccountConfig {
+        id: "personal"
+        name: "Personal"
+        block_dutch: true
+        block_tlds: [".nl"]
+        vip_senders: ["friend@example.nl"]
+        noise_domains: ["promo.shop.com"]
+    }
+    let rules: Vec<MailRule> = [
+        MailRule {
+            account_id: "personal"
+            pattern_type: "email"
+            pattern: "deals@store.com"
+            action: "archive"
+            category: "promo"
+            source: "analyze"
+            reason: "marketing blasts"
+        }
+    ]
+
+    // 1. VIP sender beats .nl TLD block.
+    let vip_msg = MailMessage {
+        uid: 1
+        from_email: "friend@example.nl"
+        from_domain: "example.nl"
+        subject: "Hey!"
+    }
+    let d1 = classify_deterministic(acc, rules, vip_msg)
+    assert d1 is .Some(dec) && dec.action == "keep" && dec.rule_source == "vip"
+
+    // 2. Non-VIP .nl sender gets archived as dutch.
+    let dutch_msg = MailMessage {
+        uid: 2
+        from_email: "nieuws@winkel.nl"
+        from_domain: "winkel.nl"
+        subject: "Aanbieding"
+    }
+    let d2 = classify_deterministic(acc, rules, dutch_msg)
+    assert d2 is .Some(dec) && dec.action == "archive" && dec.category == "dutch"
+
+    // 3. DB rule archives known promo sender.
+    let promo_msg = MailMessage {
+        uid: 3
+        from_email: "deals@store.com"
+        from_domain: "store.com"
+        subject: "50% off"
+    }
+    let d3 = classify_deterministic(acc, rules, promo_msg)
+    assert d3 is .Some(dec) && dec.action == "archive" && dec.rule_source == "rule"
+
+    // 4. Unknown sender falls through to Tier 2 (None).
+    let unknown_msg = MailMessage {
+        uid: 4
+        from_email: "bob@somecompany.com"
+        from_domain: "somecompany.com"
+        subject: "Coffee next week?"
+    }
+    assert classify_deterministic(acc, rules, unknown_msg).is_none()
+}
+
+test "mail SQLite scan grouping, rules, and audit log" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ada-mail-db")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let db_path = std.path.join(tmp.path(), "ada.db")
+        let db = open_mail_db(db_path)?
+        defer bsqlite.Database.close(move db)
+
+        let msgs: Vec<MailMessage> = [
+            MailMessage { uid: 10, gm_msgid: "100", from_email: "ads@shop.com", from_domain: "shop.com", subject: "Sale 1", list_unsubscribe: "<http://u>" },
+            MailMessage { uid: 11, gm_msgid: "101", from_email: "ads@shop.com", from_domain: "shop.com", subject: "Sale 2", list_unsubscribe: "<http://u>" },
+            MailMessage { uid: 12, gm_msgid: "102", from_email: "mom@gmail.com", from_domain: "gmail.com", subject: "Dinner?" },
+        ]
+        let n = mail_db_upsert_messages(mut db, "personal", msgs)?
+        assert n == 3
+
+        let (cnt, uniq) = mail_db_count_inbox(mut db, "personal")?
+        assert cnt == 3
+        assert uniq == 2
+
+        let top = mail_db_top_senders(mut db, "personal", 10)?
+        assert top.len() == 2
+        assert top[0].from_email == "ads@shop.com"
+        assert top[0].count == 2
+        assert top[0].has_unsubscribe
+
+        let aid = mail_db_log_action(
+            mut db,
+            "personal",
+            msgs[0],
+            TriageDecision { uid: 10, action: "archive", category: "promo", reason: "sale", rule_source: "agy" },
+        )?
+        assert aid > 0
+        let fetched = mail_db_get_action(mut db, "personal", aid)?
+        assert fetched is .Some(a) && a.gm_msgid == "100"
+    }
+}

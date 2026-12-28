@@ -1,0 +1,309 @@
+namespace ada.auto
+
+test "init and load starter config" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ada-cfg")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let cfg_dir = std.path.join(tmp.path(), "cfg")
+        let data_dir = std.path.join(tmp.path(), "data")
+        let cfg = load_app_config(.Some(cfg_dir), .Some(data_dir))?
+        let created = init_config_dir(cfg, false)?
+        assert created.len() == 4
+
+        let jobs = load_all_jobs(cfg)?
+        assert jobs.len() == 1
+        assert jobs[0].id == "x-ai-digest"
+        assert jobs[0].fetch.kind == "x_browser"
+        assert jobs[0].schedule.len() == 2
+    }
+}
+
+test "bsqlite state deduplication and kv memory" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ada-db")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let db_path = std.path.join(tmp.path(), "ada.db")
+        let db = open_db(db_path)?
+        defer bsqlite.Database.close(move db)
+
+        let run1 = db_start_run(mut db, "x-ai-digest")?
+        let items: Vec<FetchedItem> = [
+            FetchedItem { item_key: "x:1", source: "AI", text: "Hello AI", author_handle: "alice" },
+            FetchedItem { item_key: "x:2", source: "AI", text: "New model", author_handle: "bob" },
+        ]
+        let n1 = db_upsert_items(mut db, "x-ai-digest", items)?
+        assert n1 == 2
+        let n2 = db_upsert_items(mut db, "x-ai-digest", items)?
+        assert n2 == 0
+
+        let pending = db_get_undigested_items(mut db, "x-ai-digest", 50)?
+        assert pending.len() == 2
+
+        db_mark_items_digested(mut db, "x-ai-digest", pending, run1)?
+        let after = db_get_undigested_items(mut db, "x-ai-digest", 50)?
+        assert after.is_empty()
+
+        let (total, undig) = db_count_items(mut db, "x-ai-digest")?
+        assert total == 2
+        assert undig == 0
+
+        db_set_kv(mut db, "x-ai-digest", "last_digest_summary", "Covered Model X")?
+        let kv = db_get_kv(mut db, "x-ai-digest", "last_digest_summary")?
+        assert kv == .Some("Covered Model X")
+
+        db_finish_run(mut db, run1, "success", 2, 2, 2, 420, "", "", "ok", "")?
+        let last = db_get_last_run(mut db, "x-ai-digest")?
+        assert last is .Some(r) && r.status == "success"
+    }
+}
+
+test "extract tweets from X GraphQL JSON" {
+    let payload = r#"{
+        "data": {
+            "home": {
+                "instructions": [{
+                    "entries": [
+                        {
+                            "content": {
+                                "itemContent": {
+                                    "promotedMetadata": {"impressionId": "ad1"},
+                                    "tweet_results": {
+                                        "result": {
+                                            "rest_id": "999",
+                                            "legacy": {"full_text": "Buy my SaaS"}
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        {
+                            "content": {
+                                "itemContent": {
+                                    "tweet_results": {
+                                        "result": {
+                                            "__typename": "Tweet",
+                                            "rest_id": "1001",
+                                            "core": {
+                                                "user_results": {
+                                                    "result": {
+                                                        "core": {"name": "Ada", "screen_name": "ada_ai"}
+                                                    }
+                                                }
+                                            },
+                                            "note_tweet": {
+                                                "note_tweet_results": {
+                                                    "result": {
+                                                        "text": "Long-form release notes https://t.co/abc",
+                                                        "entity_set": {
+                                                            "urls": [{
+                                                                "url": "https://t.co/abc",
+                                                                "expanded_url": "https://github.com/org/repo"
+                                                            }]
+                                                        }
+                                                    }
+                                                }
+                                            },
+                                            "legacy": {
+                                                "id_str": "1001",
+                                                "full_text": "Long-form...",
+                                                "created_at": "Sun Dec 27 18:00:00 +0000 2026",
+                                                "favorite_count": 420,
+                                                "retweet_count": 55
+                                            },
+                                            "quoted_status_result": {
+                                                "result": {
+                                                    "rest_id": "1000",
+                                                    "core": {
+                                                        "user_results": {
+                                                            "result": {
+                                                                "legacy": {"name": "Author", "screen_name": "researcher"}
+                                                            }
+                                                        }
+                                                    },
+                                                    "legacy": {"full_text": "New arXiv paper dropped"}
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        {
+                            "content": {
+                                "itemContent": {
+                                    "tweet_results": {
+                                        "result": {
+                                            "rest_id": "1002",
+                                            "core": {
+                                                "user_results": {
+                                                    "result": {
+                                                        "legacy": {"name": "Booster", "screen_name": "booster"}
+                                                    }
+                                                }
+                                            },
+                                            "legacy": {
+                                                "full_text": "RT @ada_ai: Long-form...",
+                                                "retweeted_status_result": {
+                                                    "result": {
+                                                        "rest_id": "1001",
+                                                        "core": {
+                                                            "user_results": {
+                                                                "result": {
+                                                                    "core": {"name": "Ada", "screen_name": "ada_ai"}
+                                                                }
+                                                            }
+                                                        },
+                                                        "legacy": {
+                                                            "full_text": "Original text",
+                                                            "created_at": "Sun Dec 27 18:00:00 +0000 2026"
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    ]
+                }]
+            }
+        }
+    }"#
+
+    let items = extract_tweets_from_graphql(payload, "AI List")
+    assert items.len() == 1
+    assert items[0].item_key == "x:1001"
+    assert items[0].author_handle == "ada_ai"
+    assert items[0].text.contains("https://github.com/org/repo")
+    assert items[0].links.len() == 1
+    assert items[0].metrics.likes == 420
+    assert items[0].created_at == "2026-12-27T18:00:00Z"
+    assert items[0].quoted_tweet is .Some(qt) && qt.author_handle == "researcher"
+}
+
+test "parse RSS XML and render HTML email" {
+    let rss = r#"<?xml version="1.0"?>
+    <rss version="2.0"><channel><title>AI Blog</title>
+    <item>
+      <title>New Inference Trick</title>
+      <link>https://example.com/post</link>
+      <description>&lt;p&gt;2x faster decoding.&lt;/p&gt;</description>
+      <pubDate>Sun Dec 27 12:00:00 +0000 2026</pubDate>
+    </item>
+    </channel></rss>"#
+
+    let items = parse_feed_xml(std.bytes.of_str(rss).view_of(), "AI Blog")
+    assert items.len() == 1
+    assert items[0].text.contains("2x faster decoding.")
+
+    let html = render_markdown_email("Ada Test", "## TL;DR\n\n- Big [launch](https://example.com)")
+    assert html.contains("Ada")
+    assert html.contains("https://example.com")
+}
+
+test "systemd sync and lossless TOML toggle" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ada-sysd")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let cfg = load_app_config(
+            .Some(std.path.join(tmp.path(), "cfg")),
+            .Some(std.path.join(tmp.path(), "data")),
+        )?
+        let _ = init_config_dir(cfg, false)?
+        let sdir = std.path.join(tmp.path(), "systemd")
+        std.sys.Fs.make_dir_all(sdir)?
+        let unmanaged = std.path.join(sdir, "ada-custom.timer")
+        std.sys.write_text(unmanaged, "[Timer]\nOnCalendar=daily\n")?
+
+        let jobs = load_all_jobs(cfg)?
+        let r1 = sync_systemd_timers(cfg, jobs, .Some(sdir.clone()), false, false)?
+        assert r1.written.len() == 1
+        assert r1.written[0] == "ada-x-ai-digest.timer"
+        assert std.sys.Fs.exists(std.path.join(sdir, "ada-x-ai-digest.service"))?
+        assert std.sys.Fs.exists(unmanaged)?
+
+        let job_path = std.path.join(cfg.jobs_dir(), "x-ai-digest.toml")
+        set_job_enabled_in_file(job_path, false)?
+        let jobs2 = load_all_jobs(cfg)?
+        assert !jobs2[0].enabled
+
+        let r2 = sync_systemd_timers(cfg, jobs2, .Some(sdir), false, false)?
+        assert r2.disabled.len() == 1
+    }
+}
+
+test "end to end runner pipeline with mocked fetch and agent" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ada-run")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let cfg = load_app_config(
+            .Some(std.path.join(tmp.path(), "cfg")),
+            .Some(std.path.join(tmp.path(), "data")),
+        )?
+        let _ = init_config_dir(cfg, false)?
+        let job = load_job(cfg, "x-ai-digest")?
+        job.deliver.types = ["file"]
+
+        let sample: Vec<FetchedItem> = [
+            FetchedItem {
+                item_key: "x:555"
+                source: "Following"
+                author: "Karpathy"
+                author_handle: "karpathy"
+                text: "New coding workflow thoughts."
+                url: "https://x.com/karpathy/status/555"
+                created_at: "2026-12-27T17:00:00Z"
+            }
+        ]
+
+        // 1. Dry-run saves preview without marking digested.
+        let dry = run_job_with_hooks(
+            cfg,
+            job,
+            RunOptions { dry_run: true },
+            { _c, _j => Result.Ok(FetchResult { items: sample.clone() }) },
+            { _c, _j, _p => Result.Ok(AgentResult { output: "## TL;DR\n\n- Karpathy shared new coding workflow notes.", duration_ms: 123, provider: "agy" }) },
+        )?
+        assert dry.status == "dry_run"
+        assert dry.items_new == 1
+        assert std.sys.Fs.exists(dry.output_md_path)?
+
+        // 2. Real run delivers and marks digested.
+        let real = run_job_with_hooks(
+            cfg,
+            job,
+            RunOptions {},
+            { _c, _j => Result.Ok(FetchResult { items: sample.clone() }) },
+            { _c, _j, _p => Result.Ok(AgentResult { output: "## TL;DR\n\n- Karpathy shared new coding workflow notes.", duration_ms: 123, provider: "agy" }) },
+        )?
+        assert real.status == "success"
+        assert real.items_used == 1
+        assert real.delivered
+
+        // 3. Repeat run with same items skips gracefully.
+        let skipped = run_job_with_hooks(
+            cfg,
+            job,
+            RunOptions {},
+            { _c, _j => Result.Ok(FetchResult { items: sample.clone() }) },
+            { _c, _j, _p => Result.Ok(AgentResult { output: "## TL;DR\n\n- Should not run.", duration_ms: 1, provider: "agy" }) },
+        )?
+        assert skipped.status == "skipped"
+
+        // 4. --skip-fetch reuses cached items for prompt iteration.
+        let iter_run = run_job_with_hooks(
+            cfg,
+            job,
+            RunOptions { dry_run: true, skip_fetch: true },
+            { _c, _j => Result.Ok(FetchResult {}) },
+            { _c, _j, _p => Result.Ok(AgentResult { output: "## TL;DR\n\n- Re-synthesized from cache.", duration_ms: 99, provider: "agy" }) },
+        )?
+        assert iter_run.status == "dry_run"
+        assert iter_run.items_used == 1
+    }
+}

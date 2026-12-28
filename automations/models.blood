@@ -1,0 +1,111 @@
+namespace ada.auto
+
+/// Unified error type for Ada automations.
+pub enum AdaError {
+    Config { message: str }
+    Io { message: str }
+    Db { message: str }
+    SessionExpired { profile: str, message: str }
+    Agent { message: str }
+    Deliver { message: str }
+    Cdp { message: str }
+    Runtime { message: str }
+}
+
+pub fn AdaError.describe(err: AdaError) -> str {
+    match err {
+        .Config { message } => "config error: $message"
+        .Io { message } => "io error: $message"
+        .Db { message } => "database error: $message"
+        .SessionExpired { profile, message } => "session expired ($profile): $message"
+        .Agent { message } => "agent error: $message"
+        .Deliver { message } => "delivery error: $message"
+        .Cdp { message } => "browser CDP error: $message"
+        .Runtime { message } => message.clone()
+    }
+}
+
+pub fn AdaError.is_session_expired(err: AdaError) -> bool {
+    err is .SessionExpired { .. }
+}
+
+pub fn AdaError.session_profile(err: AdaError) -> str {
+    match err {
+        .SessionExpired { profile, .. } => profile.clone()
+        _ => ""
+    }
+}
+
+@derive(Copy, std.Json)
+pub struct ItemMetrics {
+    pub likes: u64 = 0
+    pub reposts: u64 = 0
+    pub replies: u64 = 0
+    pub bookmarks: u64 = 0
+}
+
+@derive(std.Json)
+pub struct QuotedTweet {
+    pub author: str = ""
+    pub author_handle: str = ""
+    pub text: str = ""
+    pub url: str = ""
+}
+
+@derive(std.Json)
+pub struct FetchedItem {
+    pub item_key: str
+    pub source: str
+    pub text: str
+    pub author: str = ""
+    pub author_handle: str = ""
+    pub url: str = ""
+    pub created_at: str = ""
+    pub metrics: ItemMetrics = ItemMetrics {}
+    pub retweeted_by: str = ""
+    pub links: Vec<str> = []
+    pub quoted_tweet: Option<QuotedTweet> = .None
+}
+
+pub struct FetchResult {
+    pub items: Vec<FetchedItem> = []
+    pub warnings: Vec<str> = []
+}
+
+pub struct AgentResult {
+    pub output: str
+    pub duration_ms: u64 = 0
+    pub provider: str = "agy"
+    pub model: str = ""
+}
+
+pub struct RunResult {
+    pub run_id: i64
+    pub job_id: str
+    pub status: str
+    pub items_fetched: u64 = 0
+    pub items_new: u64 = 0
+    pub items_used: u64 = 0
+    pub agy_duration_ms: u64 = 0
+    pub output_md_path: str = ""
+    pub output_html_path: str = ""
+    pub delivered: bool = false
+    pub error: str = ""
+    pub summary_preview: str = ""
+}
+
+pub struct RunRecord {
+    pub id: i64
+    pub job_id: str
+    pub started_at: str
+    pub finished_at: str = ""
+    pub status: str
+    pub items_fetched: i64 = 0
+    pub items_new: i64 = 0
+    pub items_used: i64 = 0
+    pub agy_duration_ms: i64 = 0
+    pub output_md_path: str = ""
+    pub output_html_path: str = ""
+    pub summary_preview: str = ""
+    pub error: str = ""
+}

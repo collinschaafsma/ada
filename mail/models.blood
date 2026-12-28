@@ -1,0 +1,100 @@
+namespace ada.mail
+
+pub struct MailAccountConfig {
+    pub id: str
+    pub name: str
+    pub backend: str = "imap" // "imap" now; extensible to "gmail_api" for Workspace
+    pub enabled: bool = true
+    pub host: str = "imap.gmail.com"
+    pub port: u64 = 993
+    pub username: str = ""
+    pub password: str = ""
+    pub inbox_mailbox: str = "INBOX"
+    pub all_mail_mailbox: str = "[Gmail]/All Mail"
+    pub archive_mode: str = "gmail_expunge" // "gmail_expunge" | "move_archive"
+    pub schedule: Vec<str> = []
+    pub randomized_delay_sec: u64 = 180
+    pub batch_size: u64 = 25
+    pub max_triage_per_run: u64 = 100
+    pub auto_learn_rules: bool = true
+    pub block_dutch: bool = true
+    pub block_tlds: Vec<str> = []
+    pub vip_senders: Vec<str> = []
+    pub vip_domains: Vec<str> = []
+    pub noise_senders: Vec<str> = []
+    pub noise_domains: Vec<str> = []
+    pub model: str = ""
+    pub effort: str = "low"
+}
+
+pub struct MailConfig {
+    pub accounts: Vec<MailAccountConfig> = []
+}
+
+pub struct MailMessage {
+    pub uid: u64
+    pub gm_msgid: str = ""
+    pub gm_thrid: str = ""
+    pub gm_labels: str = ""
+    pub from_raw: str = ""
+    pub from_email: str = ""
+    pub from_domain: str = ""
+    pub subject: str = ""
+    pub date_raw: str = ""
+    pub list_unsubscribe: str = ""
+    pub auto_submitted: str = ""
+    pub precedence: str = ""
+    pub content_language: str = ""
+    pub snippet: str = ""
+}
+
+pub struct SenderSummary {
+    pub from_email: str
+    pub from_domain: str
+    pub count: i64
+    pub has_unsubscribe: bool
+    pub sample_subjects: Vec<str> = []
+}
+
+pub struct MailRule {
+    pub account_id: str
+    pub pattern_type: str // "email" | "domain"
+    pub pattern: str
+    pub action: str       // "keep" | "archive"
+    pub category: str     // "human" | "important" | "promo" | "newsletter" | "notification" | "dutch"
+    pub source: str       // "user" | "analyze" | "auto"
+    pub reason: str = ""
+}
+
+pub struct MailActionRecord {
+    pub id: i64
+    pub account_id: str
+    pub uid: i64
+    pub gm_msgid: str
+    pub from_email: str
+    pub subject: str
+    pub action: str
+    pub category: str
+    pub reason: str
+    pub rule_source: str
+    pub acted_at: str
+    pub undone_at: str = ""
+}
+
+pub struct TriageDecision {
+    pub uid: u64
+    pub action: str       // "keep" | "archive" | "unsure"
+    pub category: str
+    pub reason: str
+    pub rule_source: str  // "vip" | "rule" | "tld" | "dutch" | "agy"
+    pub learn_sender: bool = false
+}
+
+pub struct TriageReport {
+    pub scanned: u64 = 0
+    pub kept: u64 = 0
+    pub archived: u64 = 0
+    pub unsure: u64 = 0
+    pub llm_classified: u64 = 0
+    pub rules_learned: u64 = 0
+}

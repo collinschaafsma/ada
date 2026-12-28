@@ -1,0 +1,298 @@
+namespace ada.auto
+
+@derive(Copy)
+pub struct RunOptions {
+    pub dry_run: bool = false
+    pub no_deliver: bool = false
+    pub skip_fetch: bool = false
+    pub verbose: bool = false
+}
+
+pub fn period_label(hour: u64) -> str {
+    if hour < 12 { return "Morning" }
+    if hour < 17 { return "Afternoon" }
+    "Evening"
+}
+
+pub fn render_subject(template: str, job: JobConfig, dt: std.time.DateTime) -> str {
+    let iso_date = std.time.format_date(dt.date)
+    let nice_date = std.time.format_civil(dt, "%b %d, %Y")
+    let hhmm = std.time.format_civil(dt, "%H:%M")
+    let period = period_label(dt.time.hour.to_u64())
+
+    template
+        .replace("{{job_name}}", job.name)
+        .replace("{{job_id}}", job.id)
+        .replace("{{date}}", nice_date)
+        .replace("{{iso_date}}", iso_date)
+        .replace("{{time}}", hhmm)
+        .replace("{{period}}", period)
+}
+
+priv fn emit_log(verbose: bool, msg: str) needs { std.sys.Stdio } {
+    if verbose {
+        std.sys.Stdio.eprintln(msg)
+    }
+}
+
+priv fn maybe_notify_error(
+    cfg: AppConfig,
+    job: JobConfig,
+    mut db: bsqlite.Database,
+    err: AdaError,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !job.deliver.notify_on_error { return }
+
+    let is_sess = err.is_session_expired()
+    let title = if is_sess {
+        "Ada · [${job.name}] Login required"
+    } else {
+        "Ada · [${job.name}] Automation failed"
+    }
+    let body = err.describe()
+
+    if cfg.notify_desktop {
+        let _ = send_desktop_notification(title, clip_utf8(body, 240), "critical")
+    }
+
+    let email_to = if !cfg.error_email_to.is_empty() {
+        cfg.error_email_to.clone()
+    } else if !job.deliver.to.is_empty() {
+        job.deliver.to.clone()
+    } else {
+        cfg.smtp.default_to.clone()
+    }
+    if email_to.is_empty() || cfg.smtp.host.is_empty() || cfg.smtp.password.is_empty() {
+        return
+    }
+
+    // Rate-limit failure alert emails to once every 6 hours per job.
+    let now_ts = std.sys.Clock.wall()
+    let last_raw = db_get_kv(mut db, job.id, "last_error_email_at") ?? .None
+    if last_raw is .Some(last_iso) {
+        if (try std.time.parse_rfc3339(last_iso)) is .Ok(last_ts) {
+            if now_ts.ns - last_ts.ns < (6 * 3600 * 1_000_000_000) {
+                return
+            }
+        }
+    }
+
+    let md_body = "## $title\n\n**Job:** `${job.id}` (${job.name})\n\n**Error:**\n\n```\n$body\n```\n"
+    if is_sess {
+        let prof = err.session_profile()
+        md_body.push("\nRun `ada auto login $prof` in a terminal to sign back in.\n")
+    }
+    let html_body = render_markdown_email(title, md_body)
+    if (try send_email(cfg, email_to, title, md_body, html_body)) is .Ok(_) {
+        let _ = try db_set_kv(mut db, job.id, "last_error_email_at", utc_now_iso())
+    }
+}
+
+/// Execute one full automation run (with lock, SQLite state, fetch, agy, archive, deliver).
+pub fn run_job(
+    cfg: AppConfig,
+    job: JobConfig,
+    opts: RunOptions,
+) -> RunResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { AdaError } {
+    run_job_with_hooks(
+        cfg,
+        job,
+        opts,
+        { c, j => try run_fetcher(c, j) },
+        { c, j, p => try invoke_agent(c, j, p) },
+    )?
+}
+
+/// Testable core pipeline accepting injectable fetch & agent handlers.
+pub fn run_job_with_hooks(
+    cfg: AppConfig,
+    job: JobConfig,
+    opts: RunOptions,
+    fetcher: (AppConfig, JobConfig) -> Result<FetchResult, AdaError>,
+    agent_fn: (AppConfig, JobConfig, str) -> Result<AgentResult, AdaError>,
+) -> RunResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { AdaError } {
+    std.sys.Fs.make_dir_all(cfg.locks_dir()) catch {
+        _ => fail .Io { message: "failed creating locks dir ${cfg.locks_dir()}" }
+    }
+    let lock_path = std.path.join(cfg.locks_dir(), "${job.id}.lock")
+    let lock_opt = std.sys.Fs.try_lock_path(lock_path, .Exclusive) catch {
+        _ => fail .Io { message: "failed acquiring lock $lock_path" }
+    }
+    let .Some(lock_handle) = lock_opt else {
+        fail .Runtime { message: "job '${job.id}' is already running (lock held: $lock_path)" }
+    }
+    defer std.sys.Fs.Lock.release(move lock_handle)
+
+    let db = open_db(cfg.db_path())?
+    let res = execute_locked(cfg, job, opts, mut db, fetcher, agent_fn) catch {
+        e => {
+            bsqlite.Database.close(move db)
+            fail e
+        }
+    }
+    bsqlite.Database.close(move db)
+    res
+}
+
+priv fn execute_locked(
+    cfg: AppConfig,
+    job: JobConfig,
+    opts: RunOptions,
+    mut db: bsqlite.Database,
+    fetcher: (AppConfig, JobConfig) -> Result<FetchResult, AdaError>,
+    agent_fn: (AppConfig, JobConfig, str) -> Result<AgentResult, AdaError>,
+) -> RunResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { AdaError } {
+    let run_id = db_start_run(mut db, job.id)?
+    let items_fetched: u64 = 0
+    let items_new: u64 = 0
+    let items_used: Vec<FetchedItem> = []
+
+    let outcome = try {
+        let instructions = resolve_prompt(cfg, job)?
+        let fkind = job.fetch.kind.trim()
+
+        // Stage 1: Fetch & deduplicate via SQLite.
+        if !fkind.is_empty() && fkind != "none" {
+            if !opts.skip_fetch {
+                emit_log(opts.verbose, "[${job.id}] Fetching via $fkind...")
+                let fr = match move fetcher(cfg, job) {
+                    .Ok(v) => v
+                    .Err(e) => fail e
+                }
+                for w in fr.warnings {
+                    std.sys.Stdio.eprintln("[${job.id}] Warning: $w")
+                }
+                items_fetched = fr.items.len()
+                items_new = db_upsert_items(mut db, job.id, fr.items)?
+                emit_log(opts.verbose, "[${job.id}] Fetched $items_fetched items ($items_new new).")
+            }
+
+            let limit = if job.fetch.max_items > 120 { job.fetch.max_items } else { 120 }
+            items_used = db_get_undigested_items(mut db, job.id, limit)?
+            if opts.skip_fetch && items_used.is_empty() {
+                let rec_limit = if job.fetch.max_items > 0 && job.fetch.max_items < 50 {
+                    job.fetch.max_items
+                } else {
+                    50
+                }
+                items_used = db_get_recent_items(mut db, job.id, rec_limit)?
+                emit_log(opts.verbose, "[${job.id}] --skip-fetch: reusing ${items_used.len()} recent cached items.")
+            }
+
+            if items_used.is_empty() && job.deliver.skip_if_empty {
+                let msg = "Skipped: no new items since last digest."
+                db_finish_run(mut db, run_id, "skipped", items_fetched, items_new, 0, 0, "", "", msg, "")?
+                return RunResult {
+                    run_id
+                    job_id: job.id.clone()
+                    status: "skipped"
+                    items_fetched
+                    items_new
+                    items_used: 0
+                    summary_preview: move msg
+                }
+            }
+        }
+
+        // Stage 2: Build prompt & invoke headless `agy -p`.
+        let now_ts = std.sys.Clock.wall()
+        let now_local = std.time.local(now_ts) catch { _ => std.time.utc(now_ts) }
+        let now_label = std.time.format_civil(now_local, "%Y-%m-%d %H:%M")
+        let prev_digest = db_get_kv(mut db, job.id, "last_digest_summary")?
+        let full_prompt = build_full_prompt(instructions, job, items_used, prev_digest, now_label)
+
+        emit_log(
+            opts.verbose,
+            "[${job.id}] Invoking agent with ${items_used.len()} items (${full_prompt.len()} bytes)...",
+        )
+        let agent_res = match move agent_fn(cfg, job, full_prompt) {
+            .Ok(v) => v
+            .Err(e) => fail e
+        }
+
+        // Stage 3: Render HTML & archive locally.
+        let subject = render_subject(job.deliver.subject, job, now_local)
+        let html_body = render_markdown_email(subject, agent_res.output)
+
+        let digest_dir = std.path.join(cfg.digests_dir(), job.id)
+        std.sys.Fs.make_dir_all(digest_dir) catch {
+            _ => fail .Io { message: "failed creating digest archive dir $digest_dir" }
+        }
+        let prefix = if opts.dry_run { "dryrun_" } else { "" }
+        let stamp = std.time.format_civil(now_local, "%Y-%m-%d_%H%M%S")
+        let md_path = std.path.join(digest_dir, "${prefix}${stamp}.md")
+        let html_path = std.path.join(digest_dir, "${prefix}${stamp}.html")
+        std.sys.write_text(md_path, "${agent_res.output}\n") catch {
+            _ => fail .Io { message: "failed writing digest markdown $md_path" }
+        }
+        std.sys.write_text(html_path, html_body) catch {
+            _ => fail .Io { message: "failed writing digest html $html_path" }
+        }
+
+        // Stage 4: Deliver unless dry-run / no-deliver.
+        let delivered: bool = false
+        if !opts.dry_run && !opts.no_deliver {
+            let channels = deliver_digest(cfg, job, subject, agent_res.output, html_body)?
+            delivered = !channels.is_empty()
+            emit_log(opts.verbose, "[${job.id}] Delivered via: ${std.text.join(channels, ", ")}")
+        }
+
+        // Stage 5: Persist state in SQLite.
+        let used_count = items_used.len()
+        if !opts.dry_run {
+            db_mark_items_digested(mut db, job.id, items_used, run_id)?
+            db_set_kv(mut db, job.id, "last_digest_summary", clip_utf8(agent_res.output, 2500))?
+        }
+
+        let status = if opts.dry_run { "dry_run" } else { "success" }
+        let preview = clip_utf8(collapse_ws(agent_res.output), 240)
+        db_finish_run(
+            mut db,
+            run_id,
+            status,
+            items_fetched,
+            items_new,
+            used_count,
+            agent_res.duration_ms,
+            md_path,
+            html_path,
+            preview,
+            "",
+        )?
+
+        RunResult {
+            run_id
+            job_id: job.id.clone()
+            status: move status
+            items_fetched
+            items_new
+            items_used: used_count
+            agy_duration_ms: agent_res.duration_ms
+            output_md_path: move md_path
+            output_html_path: move html_path
+            delivered
+            summary_preview: move preview
+        }
+    } catch {
+        err => {
+            let _ = try db_finish_run(
+                mut db,
+                run_id,
+                "error",
+                items_fetched,
+                items_new,
+                items_used.len(),
+                0,
+                "",
+                "",
+                "",
+                err.describe(),
+            )
+            if !opts.dry_run {
+                maybe_notify_error(cfg, job, mut db, err)
+            }
+            fail err
+        }
+    }
+    outcome
+}

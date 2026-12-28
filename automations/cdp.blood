@@ -1,0 +1,513 @@
+namespace ada.auto
+
+/// Pure-Blood Chrome DevTools Protocol (CDP) client over raw TCP + RFC 6455 WebSocket.
+pub struct CdpClient {
+    pub fd: std.os.Fd
+    pub poller: std.sys.Poller
+    pub ws: http.WsClient
+    pub next_id: u64 = 1
+    pub pending_events: Vec<str> = []
+    pub rx_buf: std.bytes.Bytes
+}
+
+priv fn random_nonce16() -> [u8; 16] needs { std.sys.Random } fails { AdaError } {
+    let raw = std.sys.Random.bytes(16) catch {
+        _ => fail .Cdp { message: "failed generating random WebSocket nonce" }
+    }
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0..16 {
+        if i < raw.len() { out[i] = raw[i] }
+    }
+    out
+}
+
+priv fn random_mask4() -> [u8; 4] needs { std.sys.Random } fails { AdaError } {
+    let raw = std.sys.Random.bytes(4) catch {
+        _ => fail .Cdp { message: "failed generating random WebSocket mask" }
+    }
+    let out: [u8; 4] = [0u8; 4]
+    for i in 0..4 {
+        if i < raw.len() { out[i] = raw[i] }
+    }
+    out
+}
+
+priv fn parse_content_length(headers: str) -> Option<u64> {
+    for line in headers.lines() {
+        let trimmed = line.trim()
+        let colon = trimmed.find(":") catch { std.NotFound => continue }
+        let name_v: view str = trimmed[0..colon]
+        let name = name_v.trim()
+        if eq_ascii_ignore_case(name, "content-length") {
+            let val_v: view str = trimmed[(colon + 1)..]
+            let val = val_v.trim()
+            let parsed: Option<u64> = try std.num.parse_u64(val)
+            if parsed is .Some(n) {
+                return .Some(n)
+            }
+        }
+    }
+    .None
+}
+
+priv fn eq_ascii_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let la = if ca >= 'A' && ca <= 'Z' { ca + 32 } else { ca }
+        let lb = if cb >= 'A' && cb <= 'Z' { cb + 32 } else { cb }
+        if la != lb { return false }
+    }
+    true
+}
+
+/// Perform a minimal plain HTTP/1.1 request over loopback to Chromium's DevTools HTTP endpoint.
+pub fn cdp_http_request(
+    port: u16,
+    method: str,
+    path: str,
+) -> str needs { std.sys.Net, std.sys.Clock } fails { AdaError } {
+    let addr = std.sys.SocketAddr.localhost(port)
+    let timeout = std.os.Timespec { sec: 5, nsec: 0 }
+    let fd = std.sys.Net.connect(addr, .Some(timeout)) catch {
+        std.sys.IoError { .. } => fail .Cdp { message: "failed connecting to Chromium DevTools on 127.0.0.1:$port" }
+    }
+    let req = "$method $path HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n"
+    let prep_ok = try {
+        std.sys.Net.send(fd, std.bytes.of_str(req).view_of())?
+        std.sys.Net.set_nonblocking(fd, true)?
+        true
+    } catch {
+        _ => false
+    }
+    if !prep_ok {
+        std.sys.Net.close_quiet(move fd)
+        fail .Cdp { message: "failed sending HTTP request to Chromium DevTools" }
+    }
+
+    let raw = std.bytes.Bytes.with_capacity(4096)
+    let header_end: Option<u64> = .None
+    let expected_len: Option<u64> = .None
+    let deadline = std.time.Timer.start()
+    while deadline.elapsed_ms() < 10_000 {
+        let chunk = std.bytes.Bytes.with_capacity(4096)
+        let n = std.sys.Net.recv_upto(fd, mut chunk, 4096) catch {
+            std.sys.IoError { kind, .. } if kind is std.sys.IoKind.WouldBlock => {
+                // If we already got headers without Content-Length and data stopped arriving, finish.
+                if header_end.is_some() && expected_len.is_none() && deadline.elapsed_ms() > 300 {
+                    break
+                }
+                std.time.sleep(std.time.millis(10))
+                continue
+            }
+            _ => break
+        }
+        if n == 0 { break }
+        raw.push_bytes(chunk.view_of())
+
+        if header_end.is_none() {
+            if (try raw.to_str()) is .Ok(text_so_far) {
+                if (try text_so_far.find("\r\n\r\n")) is .Ok(sep) {
+                    let hdr_v: view str = text_so_far[0..sep]
+                    expected_len = parse_content_length(hdr_v.to_owned())
+                    header_end = .Some(sep + 4)
+                }
+            }
+        }
+        if header_end is .Some(hend) && expected_len is .Some(clen) {
+            if raw.len() >= hend + clen { break }
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+
+    let text = raw.to_str() catch {
+        _ => fail .Cdp { message: "non-UTF-8 response from Chromium DevTools HTTP endpoint" }
+    }
+    let sep = text.find("\r\n\r\n") catch {
+        std.NotFound => fail .Cdp { message: "malformed HTTP response from Chromium DevTools" }
+    }
+    let body_view: view str = text[(sep + 4)..]
+    body_view.to_owned()
+}
+
+/// Find (or create) a page target and return its WebSocket path (e.g. `/devtools/page/...`).
+pub fn cdp_discover_page_ws_path(port: u16) -> str needs { std.sys.Net, std.sys.Clock } fails { AdaError } {
+    let body = cdp_http_request(port, "GET", "/json/list")?
+    if extract_page_ws_path(body, port) is .Some(ws_path) {
+        return ws_path
+    }
+    let created = cdp_http_request(port, "PUT", "/json/new?about:blank")?
+    let doc = std.json.Doc.parse(created) catch {
+        _ => fail .Cdp { message: "failed parsing /json/new response from Chromium" }
+    }
+    let root = doc.root()
+    if root.get("webSocketDebuggerUrl") is .Some(url_node) {
+        if url_node.as_str() is .Some(ws_url) {
+            return strip_ws_host(ws_url)
+        }
+    }
+    fail .Cdp { message: "Chromium returned no page webSocketDebuggerUrl" }
+}
+
+pub fn extract_page_ws_path(list_json: str, _port: u16) -> Option<str> {
+    let doc = std.json.Doc.parse(list_json) catch { _ => return .None }
+    let root = doc.root()
+    let it = root.elems()
+    while it.next(root) is .Some(item) {
+        let is_page = match item.get("type") {
+            .Some(tn) => (tn.as_str() ?? "") == "page"
+            .None => false
+        }
+        if !is_page { continue }
+        if item.get("webSocketDebuggerUrl") is .Some(un) {
+            if un.as_str() is .Some(ws_url) && !ws_url.is_empty() {
+                return .Some(strip_ws_host(ws_url))
+            }
+        }
+    }
+    .None
+}
+
+priv fn strip_ws_host(ws_url: str) -> str {
+    let idx = ws_url.find("/devtools/") catch {
+        std.NotFound => return ws_url.clone()
+    }
+    let tail: view str = ws_url[idx..]
+    tail.to_owned()
+}
+
+/// Spawn headless Chromium on a free OS-assigned DevTools port and wait for DevToolsActivePort.
+pub fn spawn_headless_chromium(
+    browser_bin: str,
+    profile_dir: str,
+    width: u64,
+    height: u64,
+) -> (std.sys.IoChild, u16) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { AdaError } {
+    if browser_bin.is_empty() {
+        fail .Cdp { message: "no Chromium/Chrome executable found; set [browser].executable_path in ~/.config/ada/config.toml" }
+    }
+
+    // Remove stale DevToolsActivePort so we never connect to a dead port.
+    let active_port_path = std.path.join(profile_dir, "DevToolsActivePort")
+    if (std.sys.Fs.exists(active_port_path) ?? false) {
+        let _ = try std.sys.Fs.remove(active_port_path)
+    }
+
+    let cmd = std.sys.command(browser_bin)
+    std.sys.arg(mut cmd, "--headless=new")
+    std.sys.arg(mut cmd, "--remote-debugging-port=0")
+    std.sys.arg(mut cmd, "--user-data-dir=$profile_dir")
+    std.sys.arg(mut cmd, "--no-first-run")
+    std.sys.arg(mut cmd, "--no-default-browser-check")
+    std.sys.arg(mut cmd, "--disable-background-networking")
+    std.sys.arg(mut cmd, "--disable-blink-features=AutomationControlled")
+    std.sys.arg(mut cmd, "--window-size=$width,$height")
+    std.sys.arg(mut cmd, "about:blank")
+
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Null
+        stderr: .Capture
+        own_group: false
+        reset_sigpipe: true
+        detached: false
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { .. } => fail .Cdp { message: "failed launching Chromium ($browser_bin)" }
+    }
+
+    let timer = std.time.Timer.start()
+    while timer.elapsed_ms() < 15_000 {
+        if (std.sys.Fs.exists(active_port_path) ?? false) {
+            let content = std.sys.Fs.read_text(active_port_path) ?? ""
+            let lines = content.lines()
+            if !lines.is_empty() {
+                let first = lines[0].trim()
+                if !first.is_empty() {
+                    let parsed = std.num.parse_u64(first) catch { _ => 0 }
+                    if parsed > 0 && parsed <= 65535 {
+                        // Brief settle so HTTP listener is accepting connections.
+                        std.time.sleep(std.time.millis(150))
+                        return (move child, parsed.to_u16())
+                    }
+                }
+            }
+        }
+        std.time.sleep(std.time.millis(100))
+    }
+
+    child.abort()
+    fail .Cdp { message: "timed out waiting for Chromium DevToolsActivePort in $profile_dir" }
+}
+
+priv fn flush_ws_tx(
+    fd: std.os.Fd,
+    mut ws: http.WsClient,
+) needs { std.sys.Net, std.sys.Clock } fails { AdaError } {
+    if !ws.has_tx() { return }
+    let tx_copy = std.bytes.Bytes.new()
+    tx_copy.push_bytes(ws.tx_view())
+    let total = tx_copy.len()
+    let sent: u64 = 0
+    let timer = std.time.Timer.start()
+    while sent < total {
+        if timer.elapsed_ms() > 15_000 {
+            fail .Cdp { message: "timed out writing to Chromium CDP WebSocket" }
+        }
+        let n = std.sys.Net.send_from(fd, tx_copy, sent) catch {
+            std.sys.IoError { kind, .. } if kind is std.sys.IoKind.WouldBlock => {
+                std.time.sleep(std.time.millis(5))
+                continue
+            }
+            _ => fail .Cdp { message: "socket send failed on Chromium CDP WebSocket" }
+        }
+        if n == 0 {
+            std.time.sleep(std.time.millis(5))
+            continue
+        }
+        sent += n
+    }
+    ws.consume_tx(total)
+}
+
+pub fn CdpClient.connect(
+    port: u16,
+    ws_path: str,
+) -> CdpClient needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { AdaError } {
+    let addr = std.sys.SocketAddr.localhost(port)
+    let timeout = std.os.Timespec { sec: 5, nsec: 0 }
+    let fd = std.sys.Net.connect(addr, .Some(timeout)) catch {
+        _ => fail .Cdp { message: "failed connecting CDP WebSocket TCP to 127.0.0.1:$port" }
+    }
+
+    let nonce = random_nonce16() catch {
+        e => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        }
+    }
+    let cfg = http.WsClientConfig {
+        max_frame_bytes: 16_777_216
+        max_message_bytes: 33_554_432
+        max_header_bytes: 16_384
+        auto_pong: true
+    }
+    let empty_hdrs: Vec<(str, str)> = []
+    let ws = http.WsClient.connect(
+        "127.0.0.1:$port",
+        ws_path,
+        nonce,
+        empty_hdrs.view_of(),
+        .None,
+        cfg,
+    ) catch {
+        _ => {
+            std.sys.Net.close_quiet(move fd)
+            fail .Cdp { message: "failed initializing WebSocket handshake for $ws_path" }
+        }
+    }
+
+    flush_ws_tx(fd, mut ws) catch {
+        e => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        }
+    }
+
+    let poller = std.sys.Poll.open() catch {
+        _ => {
+            std.sys.Net.close_quiet(move fd)
+            fail .Cdp { message: "failed opening OS poller for CDP socket" }
+        }
+    }
+    let reg_ok = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        let interest = std.sys.Interest.of(.Readable)
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, interest)?
+        true
+    } catch {
+        _ => false
+    }
+    if !reg_ok {
+        let _ = try std.sys.Poll.close(mut poller)
+        std.sys.Net.close_quiet(move fd)
+        fail .Cdp { message: "failed configuring non-blocking CDP socket" }
+    }
+
+    let client = CdpClient {
+        fd: move fd
+        poller: move poller
+        ws: move ws
+        next_id: 1
+        pending_events: []
+        rx_buf: std.bytes.Bytes.with_capacity(65_536)
+    }
+
+    // Complete RFC 6455 HTTP 101 handshake.
+    let timer = std.time.Timer.start()
+    while !(client.ws.phase() is .Open) {
+        if timer.elapsed_ms() > 10_000 {
+            CdpClient.close(move client)
+            fail .Cdp { message: "timed out completing CDP WebSocket handshake" }
+        }
+        let msgs = client.poll_messages(250) catch {
+            e => {
+                CdpClient.close(move client)
+                fail e
+            }
+        }
+        for m in move msgs {
+            client.pending_events.push(move m)
+        }
+    }
+    client
+}
+
+pub fn CdpClient.close(move c: CdpClient) needs { std.sys.Net, std.sys.Poll } {
+    let poller = move c.poller
+    let _ = try std.sys.Poll.close(mut poller)
+    std.sys.Net.close_quiet(move c.fd)
+}
+
+/// Poll the socket for up to `wait_ms` and return any complete WebSocket text frames received.
+priv fn CdpClient.poll_messages(
+    mut c: CdpClient,
+    wait_ms: u64,
+) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { AdaError } {
+    let poll_events: Vec<std.sys.PollEvent> = []
+    let timeout_ns: u64 = wait_ms * 1_000_000
+    let ready = std.sys.Poll.wait(mut c.poller, mut poll_events, .Some(timeout_ns)) catch {
+        _ => fail .Cdp { message: "poll wait failed on CDP socket" }
+    }
+
+    let out: Vec<str> = []
+    if ready == 0 { return out }
+
+    let ws_events: Vec<http.WsEvent> = []
+    loop {
+        c.rx_buf.clear()
+        let n = std.sys.Net.recv_upto(c.fd, mut c.rx_buf, 65_536) catch {
+            std.sys.IoError { kind, .. } if kind is std.sys.IoKind.WouldBlock => break
+            _ => fail .Cdp { message: "socket read failed on CDP WebSocket" }
+        }
+        if n == 0 {
+            c.ws.on_eof(mut ws_events)
+            break
+        }
+        c.ws.receive(c.rx_buf.view_of(), mut ws_events) catch {
+            _ => fail .Cdp { message: "WebSocket frame decode error on CDP stream" }
+        }
+    }
+
+    // Flush any automatic Pong replies generated by WsClient.
+    while c.ws.has_pending_reply() {
+        let mask = random_mask4()?
+        let _ = c.ws.encode_next_reply(mask)
+    }
+    if c.ws.has_tx() {
+        flush_ws_tx(c.fd, mut c.ws)?
+    }
+
+    for ev in move ws_events {
+        match move ev {
+            .Message(.Text(txt)) => { out.push(move txt) }
+            .Closed(_) => fail .Cdp { message: "Chromium closed the CDP WebSocket connection" }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Send a CDP JSON-RPC command and wait for its matching response, buffering events along the way.
+pub fn CdpClient.call(
+    mut c: CdpClient,
+    method: str,
+    params_json: str,
+    timeout_ms: u64,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { AdaError } {
+    let id = c.next_id
+    c.next_id += 1
+
+    let payload = if params_json.is_empty() {
+        "{\"id\":$id,\"method\":\"$method\"}"
+    } else {
+        "{\"id\":$id,\"method\":\"$method\",\"params\":$params_json}"
+    }
+
+    let mask = random_mask4()?
+    c.ws.send_text(payload, mask) catch {
+        _ => fail .Cdp { message: "failed encoding CDP message for $method" }
+    }
+    flush_ws_tx(c.fd, mut c.ws)?
+
+    let timer = std.time.Timer.start()
+    while timer.elapsed_ms() < timeout_ms {
+        let remaining = timeout_ms - timer.elapsed_ms()
+        let step = if remaining < 150 { remaining } else { 150 }
+        let msgs = c.poll_messages(step)?
+        for msg in move msgs {
+            let reply_id = extract_cdp_id(msg)
+            if reply_id is .Some(rid) && rid == id {
+                if has_cdp_error(msg) {
+                    fail .Cdp { message: "CDP $method failed: ${clip_utf8(msg, 300)}" }
+                }
+                return msg
+            }
+            c.pending_events.push(move msg)
+        }
+    }
+    fail .Cdp { message: "timed out waiting for CDP response to $method" }
+}
+
+/// Drain all buffered + newly arriving CDP events over `wait_ms` milliseconds.
+pub fn CdpClient.drain_events(
+    mut c: CdpClient,
+    wait_ms: u64,
+) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { AdaError } {
+    let timer = std.time.Timer.start()
+    while timer.elapsed_ms() < wait_ms {
+        let rem = wait_ms - timer.elapsed_ms()
+        let step = if rem < 120 { rem } else { 120 }
+        let msgs = c.poll_messages(step)?
+        for msg in move msgs {
+            c.pending_events.push(move msg)
+        }
+    }
+    std.mem.take(mut c.pending_events)
+}
+
+/// Evaluate a JS expression in the page and return its string result (if any).
+pub fn CdpClient.eval_string(
+    mut c: CdpClient,
+    js_expr: str,
+    timeout_ms: u64,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { AdaError } {
+    let encoded_expr = std.json.encode(js_expr)
+    let params = "{\"expression\":$encoded_expr,\"returnByValue\":true,\"awaitPromise\":false}"
+    let reply = c.call("Runtime.evaluate", params, timeout_ms)?
+    let doc = std.json.Doc.parse(reply) catch { _ => return "" }
+    let root = doc.root()
+    if root.get("result") is .Some(res) {
+        if res.get("result") is .Some(inner) {
+            if inner.get("value") is .Some(val) {
+                if val.as_str() is .Some(s) { return s }
+            }
+        }
+    }
+    ""
+}
+
+priv fn extract_cdp_id(msg: str) -> Option<u64> {
+    let doc = std.json.Doc.parse(msg) catch { _ => return .None }
+    let root = doc.root()
+    if root.get("id") is .Some(n) {
+        return n.as_u64()
+    }
+    .None
+}
+
+priv fn has_cdp_error(msg: str) -> bool {
+    let doc = std.json.Doc.parse(msg) catch { _ => return false }
+    doc.root().get("error").is_some()
+}

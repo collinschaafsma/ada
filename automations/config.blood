@@ -1,0 +1,745 @@
+namespace ada.auto
+
+pub struct SmtpConfig {
+    pub host: str = ""
+    pub port: u64 = 587
+    pub username: str = ""
+    pub password: str = ""
+    pub from_address: str = ""
+    pub default_to: str = ""
+    pub use_ssl: bool = false
+    pub use_starttls: bool = true
+}
+
+pub struct BrowserConfig {
+    pub executable_path: str = ""
+    pub headless: bool = true
+    pub locale: str = "en-US"
+    pub viewport_width: u64 = 1280
+    pub viewport_height: u64 = 900
+}
+
+pub struct AgentDefaults {
+    pub provider: str = "agy"
+    pub binary: str = "agy"
+    pub model: str = ""
+    pub effort: str = "medium"
+    pub timeout_seconds: u64 = 300
+}
+
+pub struct AppConfig {
+    pub config_dir: str
+    pub data_dir: str
+    pub smtp: SmtpConfig = SmtpConfig {}
+    pub browser: BrowserConfig = BrowserConfig {}
+    pub agent: AgentDefaults = AgentDefaults {}
+    pub notify_desktop: bool = true
+    pub error_email_to: str = ""
+    pub env_overrides: Map<str, str> = Map.new()
+}
+
+pub fn AppConfig.db_path(cfg: AppConfig) -> str {
+    std.path.join(cfg.data_dir, "ada.db")
+}
+
+pub fn AppConfig.profiles_dir(cfg: AppConfig) -> str {
+    std.path.join(cfg.data_dir, "profiles")
+}
+
+pub fn AppConfig.digests_dir(cfg: AppConfig) -> str {
+    std.path.join(cfg.data_dir, "digests")
+}
+
+pub fn AppConfig.locks_dir(cfg: AppConfig) -> str {
+    std.path.join(cfg.data_dir, "locks")
+}
+
+pub fn AppConfig.automations_config_dir(cfg: AppConfig) -> str {
+    std.path.join(cfg.config_dir, "automations")
+}
+
+pub fn AppConfig.jobs_dir(cfg: AppConfig) -> str {
+    std.path.join(cfg.automations_config_dir(), "jobs")
+}
+
+pub fn AppConfig.prompts_dir(cfg: AppConfig) -> str {
+    std.path.join(cfg.automations_config_dir(), "prompts")
+}
+
+pub struct FetchTarget {
+    pub name: str = "Following"
+    pub url: str = "https://x.com/home"
+    pub tab: str = ""
+    pub max_scrolls: u64 = 8
+}
+
+pub struct RssFeed {
+    pub name: str = ""
+    pub url: str = ""
+}
+
+pub struct FetchConfig {
+    pub kind: str = "none"
+    pub profile: str = "x"
+    pub targets: Vec<FetchTarget> = []
+    pub feeds: Vec<RssFeed> = []
+    pub command: str = ""
+    pub max_age_hours: u64 = 18
+    pub max_items: u64 = 120
+    pub min_engagement: u64 = 0
+}
+
+pub struct AgentConfig {
+    pub provider: str = ""
+    pub binary: str = ""
+    pub model: str = ""
+    pub effort: str = ""
+    pub timeout_seconds: u64 = 0
+    pub mode: str = "pipe"
+    pub prompt: str = ""
+    pub prompt_file: str = ""
+    pub workspace: str = ""
+    pub sandbox: bool = true
+    pub include_previous_digest: bool = true
+}
+
+pub struct DeliverConfig {
+    pub types: Vec<str> = []
+    pub to: str = ""
+    pub subject: str = "Ada · {{job_name}} — {{date}} ({{period}})"
+    pub skip_if_empty: bool = true
+    pub notify_on_error: bool = true
+    pub command: str = ""
+}
+
+pub struct JobConfig {
+    pub id: str
+    pub name: str
+    pub path: str
+    pub enabled: bool = true
+    pub description: str = ""
+    pub schedule: Vec<str> = []
+    pub randomized_delay_sec: u64 = 120
+    pub fetch: FetchConfig = FetchConfig {}
+    pub agent: AgentConfig = AgentConfig {}
+    pub deliver: DeliverConfig = DeliverConfig {}
+}
+
+pub fn home_dir() -> str needs { std.sys.Env } {
+    std.sys.Env.var("HOME") ?? "/tmp"
+}
+
+pub fn expand_tilde(path: str) -> str needs { std.sys.Env } {
+    if path == "~" { return home_dir() }
+    if path.starts_with("~/") {
+        let rest: view str = path[2..]
+        return std.path.join(home_dir(), rest.to_owned())
+    }
+    path.clone()
+}
+
+pub fn default_config_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("ADA_CONFIG_DIR") is .Some(v) && !v.is_empty() {
+        return expand_tilde(v)
+    }
+    std.path.join(home_dir(), ".config/ada")
+}
+
+pub fn default_data_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("ADA_DATA_DIR") is .Some(v) && !v.is_empty() {
+        return expand_tilde(v)
+    }
+    std.path.join(home_dir(), ".local/share/ada")
+}
+
+pub fn find_in_path(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if name.is_empty() { return .None }
+    if name.contains("/") {
+        let expanded = expand_tilde(name)
+        let ok = std.sys.Fs.exists(expanded) ?? false
+        if ok { return .Some(expanded) }
+        return .None
+    }
+    let path_env = std.sys.Env.var("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
+    let dirs = path_env.split(":")
+    for d in dirs {
+        if d.is_empty() { continue }
+        let full = std.path.join(d, name)
+        let ok = std.sys.Fs.exists(full) ?? false
+        if ok { return .Some(full) }
+    }
+    .None
+}
+
+pub fn detect_browser_executable(configured: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if !configured.is_empty() {
+        if find_in_path(configured) is .Some(p) { return p }
+    }
+    let candidates: Vec<str> = ["chromium", "google-chrome-stable", "google-chrome", "brave"]
+    for c in candidates {
+        if find_in_path(c) is .Some(p) { return p }
+    }
+    ""
+}
+
+pub fn parse_dotenv_text(text: str) -> Map<str, str> {
+    let env_map: Map<str, str> = Map.new()
+    let lines = text.lines()
+    for raw in lines {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let body = if line.starts_with("export ") {
+            let tail: view str = line[7..]
+            tail.trim()
+        } else {
+            line
+        }
+        let eq_pos = body.find("=") catch { std.NotFound => continue }
+        let k_view: view str = body[0..eq_pos]
+        let key = k_view.trim()
+        let v_view: view str = body[(eq_pos + 1)..]
+        let val = v_view.trim()
+        if key.is_empty() { continue }
+        let cleaned = strip_matching_quotes(val)
+        env_map.insert(move key, move cleaned)
+    }
+    env_map
+}
+
+priv fn strip_matching_quotes(s: str) -> str {
+    if s.len() >= 2 {
+        let first = s.byte(0)
+        let last = s.byte(s.len() - 1)
+        if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
+            let inner: view str = s[1..(s.len() - 1)]
+            return inner.to_owned()
+        }
+    }
+    s.clone()
+}
+
+pub fn lookup_env(name: str, dotenv: Map<str, str>) -> str needs { std.sys.Env } {
+    if std.sys.Env.var(name) is .Some(v) && !v.is_empty() {
+        return v
+    }
+    if dotenv.get_view(name) is .Some(v) {
+        return v.to_owned()
+    }
+    ""
+}
+
+pub fn expand_env_str(input: str, dotenv: Map<str, str>) -> str needs { std.sys.Env } {
+    if !input.contains(r"${") { return input.clone() }
+    let out: str = ""
+    let pos: u64 = 0
+    while pos < input.len() {
+        let found = input.find_from(r"${", pos) catch {
+            std.NotFound => {
+                let tail: view str = input[pos..]
+                out.push(tail)
+                break
+            }
+        }
+        if found > pos {
+            let pre: view str = input[pos..found]
+            out.push(pre)
+        }
+        let close = input.find_from("}", found + 2) catch {
+            std.NotFound => {
+                let tail: view str = input[found..]
+                out.push(tail)
+                break
+            }
+        }
+        let var_view: view str = input[(found + 2)..close]
+        let val = lookup_env(var_view, dotenv)
+        out.push(val)
+        pos = close + 1
+    }
+    out
+}
+
+pub fn load_app_config(
+    config_dir_opt: Option<str>,
+    data_dir_opt: Option<str>,
+) -> AppConfig needs { std.sys.Env, std.sys.Fs } fails { AdaError } {
+    let cfg_dir = match config_dir_opt {
+        .Some(p) => expand_tilde(p)
+        .None => default_config_dir()
+    }
+    let dat_dir = match data_dir_opt {
+        .Some(p) => expand_tilde(p)
+        .None => default_data_dir()
+    }
+
+    let env_path = std.path.join(cfg_dir, ".env")
+    let dotenv: Map<str, str> = if (std.sys.Fs.exists(env_path) ?? false) {
+        let env_text = std.sys.Fs.read_text(env_path) catch {
+            std.sys.IoError { path, .. } => fail .Io { message: "failed reading $path" }
+            std.Malformed { .. } => fail .Config { message: "invalid UTF-8 in $env_path" }
+        }
+        parse_dotenv_text(env_text)
+    } else {
+        Map.new()
+    }
+
+    let smtp = SmtpConfig {
+        host: lookup_env("SMTP_HOST", dotenv)
+        port: parse_u64_or(lookup_env("SMTP_PORT", dotenv), 587)
+        username: lookup_env("SMTP_USERNAME", dotenv)
+        password: lookup_env("SMTP_PASSWORD", dotenv)
+        from_address: lookup_env("SMTP_FROM", dotenv)
+        default_to: lookup_env("SMTP_DEFAULT_TO", dotenv)
+    }
+    let browser = BrowserConfig {}
+    let agent = AgentDefaults {}
+    let notify_desktop: bool = true
+    let error_email_to: str = ""
+
+    let config_path = std.path.join(cfg_dir, "config.toml")
+    if (std.sys.Fs.exists(config_path) ?? false) {
+        let text = std.sys.Fs.read_text(config_path) catch {
+            std.sys.IoError { path, .. } => fail .Io { message: "failed reading $path" }
+            std.Malformed { .. } => fail .Config { message: "invalid UTF-8 in $config_path" }
+        }
+        let doc = toml.parse(text) catch {
+            _ => fail .Config { message: "failed to parse TOML in $config_path" }
+        }
+
+        if doc.get_table("general") is .Some(gen) {
+            if gen.get_bool("notify_desktop") is .Some(v) { notify_desktop = v }
+            if gen.get_str("error_email_to") is .Some(v) {
+                error_email_to = expand_env_str(v, dotenv)
+            }
+        }
+        if doc.get_table("smtp") is .Some(st) {
+            if st.get_str("host") is .Some(v) { smtp.host = expand_env_str(v, dotenv) }
+            if st.get_int("port") is .Some(v) && v > 0 { smtp.port = v.to_u64() }
+            if st.get_str("username") is .Some(v) { smtp.username = expand_env_str(v, dotenv) }
+            if st.get_str("password") is .Some(v) { smtp.password = expand_env_str(v, dotenv) }
+            if st.get_str("from_address") is .Some(v) { smtp.from_address = expand_env_str(v, dotenv) }
+            if st.get_str("default_to") is .Some(v) { smtp.default_to = expand_env_str(v, dotenv) }
+            if st.get_bool("use_ssl") is .Some(v) { smtp.use_ssl = v }
+            if st.get_bool("use_starttls") is .Some(v) { smtp.use_starttls = v }
+        }
+        if doc.get_table("browser") is .Some(bt) {
+            if bt.get_str("executable_path") is .Some(v) {
+                browser.executable_path = expand_env_str(v, dotenv)
+            }
+            if bt.get_bool("headless") is .Some(v) { browser.headless = v }
+            if bt.get_str("locale") is .Some(v) { browser.locale = v }
+            if bt.get_int("viewport_width") is .Some(v) && v > 0 { browser.viewport_width = v.to_u64() }
+            if bt.get_int("viewport_height") is .Some(v) && v > 0 { browser.viewport_height = v.to_u64() }
+        }
+        if doc.get_table("agent") is .Some(at) {
+            if at.get_str("provider") is .Some(v) { agent.provider = v }
+            if at.get_str("binary") is .Some(v) { agent.binary = v }
+            if at.get_str("model") is .Some(v) { agent.model = v }
+            if at.get_str("effort") is .Some(v) { agent.effort = v }
+            if at.get_int("timeout_seconds") is .Some(v) && v > 0 {
+                agent.timeout_seconds = v.to_u64()
+            }
+        }
+    }
+
+    browser.executable_path = detect_browser_executable(browser.executable_path)
+
+    AppConfig {
+        config_dir: move cfg_dir
+        data_dir: move dat_dir
+        smtp: move smtp
+        browser: move browser
+        agent: move agent
+        notify_desktop
+        error_email_to: move error_email_to
+        env_overrides: move dotenv
+    }
+}
+
+priv fn parse_u64_or(s: str, fallback: u64) -> u64 {
+    if s.is_empty() { return fallback }
+    std.num.parse_u64(s) catch { _ => fallback }
+}
+
+priv fn is_valid_job_id(id: str) -> bool {
+    if id.is_empty() { return false }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        let is_alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        let is_sep = i > 0 && (c == '-' || c == '_')
+        if !is_alnum && !is_sep { return false }
+    }
+    true
+}
+
+priv fn stem_of_toml(path: str) -> str {
+    let parts = path.split("/")
+    let base = if parts.is_empty() { path.clone() } else { parts[parts.len() - 1].clone() }
+    if base.ends_with(".toml") && base.len() > 5 {
+        let stem: view str = base[0..(base.len() - 5)]
+        return stem.to_owned()
+    }
+    base
+}
+
+priv fn extract_str_array(arr: Vec<toml.Value>, dotenv: Map<str, str>) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for item in arr {
+        match item {
+            .Str { v } => {
+                let expanded = expand_env_str(v, dotenv).trim()
+                if !expanded.is_empty() { out.push(move expanded) }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+pub fn load_job_file(path: str, dotenv: Map<str, str>) -> JobConfig needs { std.sys.Env, std.sys.Fs } fails { AdaError } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail .Io { message: "failed reading job file $path" }
+        std.Malformed { .. } => fail .Config { message: "invalid UTF-8 in $path" }
+    }
+    let doc = toml.parse(text) catch {
+        _ => fail .Config { message: "failed to parse TOML in $path" }
+    }
+
+    let id = match doc.get_str("id") {
+        .Some(v) => v.trim()
+        .None => stem_of_toml(path)
+    }
+    if !is_valid_job_id(id) {
+        fail .Config { message: "invalid job id '$id' in $path (use letters, digits, hyphens, underscores)" }
+    }
+
+    let name = doc.get_str("name") ?? id.clone()
+    let enabled = doc.get_bool("enabled") ?? true
+    let description = doc.get_str("description") ?? ""
+    let randomized_delay_sec: u64 = match doc.get_int("randomized_delay_sec") {
+        .Some(v) if v >= 0 => v.to_u64()
+        _ => 120
+    }
+
+    let schedule: Vec<str> = match doc.get("schedule") {
+        .Some(.Str { v }) => {
+            let trimmed = v.trim()
+            if trimmed.is_empty() { [] } else { [trimmed] }
+        }
+        .Some(.Array { items }) => extract_str_array(items, dotenv)
+        _ => []
+    }
+
+    let fetch = FetchConfig {}
+    if doc.get_table("fetch") is .Some(ft) {
+        if ft.get_str("type") is .Some(v) { fetch.kind = v }
+        if ft.get_str("profile") is .Some(v) { fetch.profile = v }
+        if ft.get_str("command") is .Some(v) { fetch.command = expand_env_str(v, dotenv) }
+        if ft.get_int("max_age_hours") is .Some(v) && v >= 0 { fetch.max_age_hours = v.to_u64() }
+        if ft.get_int("max_items") is .Some(v) && v >= 0 { fetch.max_items = v.to_u64() }
+        if ft.get_int("min_engagement") is .Some(v) && v >= 0 { fetch.min_engagement = v.to_u64() }
+
+        if ft.get_array("targets") is .Some(t_arr) {
+            for t_val in t_arr {
+                let target = FetchTarget {
+                    name: t_val.get_str("name") ?? "Following"
+                    url: expand_env_str(t_val.get_str("url") ?? "https://x.com/home", dotenv)
+                    tab: t_val.get_str("tab") ?? ""
+                    max_scrolls: match t_val.get_int("max_scrolls") {
+                        .Some(ms) if ms >= 0 => ms.to_u64()
+                        _ => 8
+                    }
+                }
+                fetch.targets.push(move target)
+            }
+        }
+        if ft.get_array("feeds") is .Some(f_arr) {
+            for f_val in f_arr {
+                let f_url = expand_env_str(f_val.get_str("url") ?? "", dotenv)
+                if !f_url.is_empty() {
+                    let feed = RssFeed {
+                        name: f_val.get_str("name") ?? f_url.clone()
+                        url: move f_url
+                    }
+                    fetch.feeds.push(move feed)
+                }
+            }
+        }
+    }
+
+    let agent = AgentConfig {}
+    if doc.get_table("agent") is .Some(at) {
+        if at.get_str("provider") is .Some(v) { agent.provider = v }
+        if at.get_str("binary") is .Some(v) { agent.binary = v }
+        if at.get_str("model") is .Some(v) { agent.model = v }
+        if at.get_str("effort") is .Some(v) { agent.effort = v }
+        if at.get_int("timeout_seconds") is .Some(v) && v >= 0 {
+            agent.timeout_seconds = v.to_u64()
+        }
+        if at.get_str("mode") is .Some(v) { agent.mode = v }
+        if at.get_str("prompt") is .Some(v) { agent.prompt = v }
+        if at.get_str("prompt_file") is .Some(v) { agent.prompt_file = expand_env_str(v, dotenv) }
+        if at.get_str("workspace") is .Some(v) { agent.workspace = expand_tilde(expand_env_str(v, dotenv)) }
+        if at.get_bool("sandbox") is .Some(v) { agent.sandbox = v }
+        if at.get_bool("include_previous_digest") is .Some(v) { agent.include_previous_digest = v }
+    }
+
+    let deliver = DeliverConfig { types: ["email"] }
+    if doc.get_table("deliver") is .Some(dt) {
+        match dt.get("type") {
+            .Some(.Str { v }) => { deliver.types = [v] }
+            .Some(.Array { items }) => { deliver.types = extract_str_array(items, dotenv) }
+            _ => {
+                if dt.get_array("types") is .Some(items) {
+                    deliver.types = extract_str_array(items, dotenv)
+                }
+            }
+        }
+        if dt.get_str("to") is .Some(v) { deliver.to = expand_env_str(v, dotenv) }
+        if dt.get_str("subject") is .Some(v) { deliver.subject = v }
+        if dt.get_bool("skip_if_empty") is .Some(v) { deliver.skip_if_empty = v }
+        if dt.get_bool("notify_on_error") is .Some(v) { deliver.notify_on_error = v }
+        if dt.get_str("command") is .Some(v) { deliver.command = expand_env_str(v, dotenv) }
+    }
+
+    JobConfig {
+        id: move id
+        name: move name
+        path: path.clone()
+        enabled
+        description: move description
+        schedule: move schedule
+        randomized_delay_sec
+        fetch: move fetch
+        agent: move agent
+        deliver: move deliver
+    }
+}
+
+pub fn load_all_jobs(cfg: AppConfig) -> Vec<JobConfig> needs { std.sys.Env, std.sys.Fs } fails { AdaError } {
+    let dir = cfg.jobs_dir()
+    if !(std.sys.Fs.exists(dir) ?? false) {
+        return []
+    }
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => fail .Io { message: "failed listing jobs dir $dir" }
+    }
+    let names: Vec<str> = []
+    for entry in entries {
+        if entry.name.ends_with(".toml") {
+            names.push(entry.name.clone())
+        }
+    }
+    names.sort()
+    let jobs: Vec<JobConfig> = []
+    for name in names {
+        let full = std.path.join(dir, name)
+        jobs.push(load_job_file(full, cfg.env_overrides)?)
+    }
+    jobs
+}
+
+pub fn load_job(cfg: AppConfig, job_id: str) -> JobConfig needs { std.sys.Env, std.sys.Fs } fails { AdaError } {
+    let jobs = load_all_jobs(cfg)?
+    for job in move jobs {
+        if job.id == job_id {
+            return job
+        }
+    }
+    fail .Config { message: "job '$job_id' not found in ${cfg.jobs_dir()}. Run `ada auto list` to see available jobs." }
+}
+
+pub fn resolve_prompt(cfg: AppConfig, job: JobConfig) -> str needs { std.sys.Env, std.sys.Fs } fails { AdaError } {
+    if !job.agent.prompt_file.is_empty() {
+        let expanded = expand_tilde(job.agent.prompt_file)
+        let candidate = if expanded.starts_with("/") {
+            expanded
+        } else {
+            let under_auto = std.path.join(cfg.automations_config_dir(), expanded)
+            if (std.sys.Fs.exists(under_auto) ?? false) {
+                under_auto
+            } else {
+                std.path.join(cfg.config_dir, expanded)
+            }
+        }
+        let text = std.sys.Fs.read_text(candidate) catch {
+            std.sys.IoError { .. } => fail .Config { message: "prompt file not found for job '${job.id}': $candidate" }
+            std.Malformed { .. } => fail .Config { message: "invalid UTF-8 in prompt file: $candidate" }
+        }
+        return text.trim()
+    }
+    if !job.agent.prompt.is_empty() {
+        return job.agent.prompt.trim()
+    }
+    fail .Config { message: "job '${job.id}' has neither agent.prompt nor agent.prompt_file" }
+}
+
+pub fn starter_config_toml() -> str {
+    """
+# Global configuration for Ada (~/.config/ada/config.toml).
+# Keep secrets in ~/.config/ada/.env (chmod 600) and reference them as $${VAR_NAME}.
+
+[general]
+notify_desktop = true
+error_email_to = "" # Optional fallback email for errors (defaults to smtp.default_to)
+
+[smtp]
+# Gmail example:
+#   host = "smtp.gmail.com", port = 587, use_starttls = true
+#   (Create a Google App Password at https://myaccount.google.com/apppasswords)
+# Fastmail example:
+#   host = "smtp.fastmail.com", port = 465, use_ssl = true, use_starttls = false
+host = "$${SMTP_HOST}"
+port = 587
+username = "$${SMTP_USERNAME}"
+password = "$${SMTP_PASSWORD}"
+from_address = "$${SMTP_FROM}"
+default_to = "$${SMTP_DEFAULT_TO}"
+use_ssl = false
+use_starttls = true
+
+[browser]
+# Leave blank to auto-detect system Chromium / Chrome.
+executable_path = ""
+headless = true
+locale = "en-US"
+viewport_width = 1280
+viewport_height = 900
+
+[agent]
+provider = "agy"
+binary = "agy"
+# Leave model blank to use your current `agy` default, or pin one from `agy models`.
+model = ""
+effort = "medium"
+timeout_seconds = 300
+"""
+}
+
+pub fn starter_env_example() -> str {
+    """
+# Copy this file to ~/.config/ada/.env and run `chmod 600 ~/.config/ada/.env`
+SMTP_HOST=smtp.gmail.com
+SMTP_PORT=587
+SMTP_USERNAME=you@gmail.com
+SMTP_PASSWORD=your-16-char-app-password
+SMTP_FROM=you@gmail.com
+SMTP_DEFAULT_TO=you@gmail.com
+"""
+}
+
+pub fn starter_x_job_toml() -> str {
+    """
+id = "x-ai-digest"
+name = "X.com AI Briefing"
+description = "Twice-daily digest of AI news, launches, and notable threads from X.com"
+enabled = true
+
+# systemd OnCalendar schedules (local machine timezone).
+# Runs at 8:00 AM and 7:00 PM every day; Persistent=true catches up after sleep.
+schedule = [
+  "*-*-* 08:00:00",
+  "*-*-* 19:00:00",
+]
+randomized_delay_sec = 180
+
+[fetch]
+type = "x_browser"
+profile = "x"
+max_age_hours = 18
+max_items = 120
+min_engagement = 0
+
+# Tip: Curated X Lists (https://x.com/i/lists/<LIST_ID>) give much higher signal
+# than the algorithmic For You feed. Add as many targets as you want below!
+[[fetch.targets]]
+name = "Following"
+url = "https://x.com/home"
+tab = "Following"
+max_scrolls = 8
+
+# Example curated X List target (uncomment and paste your list URL):
+# [[fetch.targets]]
+# name = "AI List"
+# url = "https://x.com/i/lists/YOUR_LIST_ID"
+# max_scrolls = 10
+
+[agent]
+# Runs headless via `agy -p`
+mode = "pipe"
+effort = "medium"
+timeout_seconds = 300
+prompt_file = "prompts/x-ai-digest.md"
+include_previous_digest = true
+
+[deliver]
+type = ["email"]
+to = "" # Falls back to [smtp].default_to in config.toml
+subject = "Ada · X AI Briefing — {{date}} ({{period}})"
+skip_if_empty = true
+notify_on_error = true
+"""
+}
+
+pub fn starter_x_prompt_md() -> str {
+    """
+You are Ada, my personal AI & tech intelligence assistant. Your job is to read the batch of new X.com posts fetched since my last briefing so I do NOT have to open X.com myself.
+
+Write a crisp, high-signal email briefing in clean Markdown.
+
+## Rules
+1. **Ruthlessly filter noise**: Skip engagement bait, vague hype ("big things coming"), memes, duplicate reactions to the same announcement, and off-topic chatter unless genuinely noteworthy.
+2. **Cluster & synthesize**: Group multiple posts about the same release, paper, drama, or benchmark into one tight item instead of listing 5 people saying the same thing.
+3. **Always link sources**: Include direct Markdown links `[source](url)` to the primary post(s) and any linked GitHub repos, papers, or blog posts so I can dive deeper only when something matters.
+4. **No repeats**: If a "Previous Briefing Summary" is provided below, do NOT re-report stories that were already covered unless there is a meaningful new development (and note what changed).
+5. **Be concrete**: Include exact model names, version numbers, benchmark claims, pricing, or repo names whenever present in the posts.
+6. **Keep it scannable**: Aim for a 2-4 minute read.
+
+## Output Structure
+- **TL;DR** — 3 to 5 bullet points of the single most important things that happened.
+- **Releases, Models & Tools** — New launches, open-source repos, SDKs, API updates, pricing changes.
+- **Research, Evals & Technical Insights** — Papers, benchmarks, deep engineering threads, practical workflows.
+- **Industry & Signals Worth Watching** — Major company moves, policy, notable debates, or emerging consensus.
+- **Worth a Click** — Up to 5 standout links (papers, repos, essays, demos) mentioned in the batch.
+
+Omit any section that has nothing genuinely worth reading in this batch. If literally nothing important happened, say so in 2 sentences.
+"""
+}
+
+pub fn init_config_dir(cfg: AppConfig, force: bool) -> Vec<str> needs { std.sys.Fs } fails { AdaError } {
+    let dirs: Vec<str> = [
+        cfg.config_dir.clone(),
+        cfg.automations_config_dir(),
+        cfg.jobs_dir(),
+        cfg.prompts_dir(),
+        cfg.data_dir.clone(),
+        cfg.profiles_dir(),
+        cfg.digests_dir(),
+        cfg.locks_dir(),
+    ]
+    for d in dirs {
+        std.sys.Fs.make_dir_all(d) catch {
+            std.sys.IoError { .. } => fail .Io { message: "failed creating directory $d" }
+        }
+    }
+
+    let created: Vec<str> = []
+    let files: Vec<(str, str)> = [
+        (std.path.join(cfg.config_dir, "config.toml"), starter_config_toml()),
+        (std.path.join(cfg.config_dir, ".env.example"), starter_env_example()),
+        (std.path.join(cfg.jobs_dir(), "x-ai-digest.toml"), starter_x_job_toml()),
+        (std.path.join(cfg.prompts_dir(), "x-ai-digest.md"), starter_x_prompt_md()),
+    ]
+    for pair in files {
+        let p = pair.0.clone()
+        let content = pair.1.clone()
+        let exists = std.sys.Fs.exists(p) ?? false
+        if force || !exists {
+            std.sys.write_text(p, content) catch {
+                std.sys.IoError { .. } => fail .Io { message: "failed writing $p" }
+            }
+            created.push(move p)
+        }
+    }
+    created
+}

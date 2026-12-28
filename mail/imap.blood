@@ -1,0 +1,706 @@
+namespace ada.mail
+
+/// Pure-Blood IMAP4rev1 client running over an OpenSSL TLS pipe (`openssl s_client`).
+pub struct ImapClient {
+    pub child: std.sys.IoChild
+    pub buf: std.bytes.Bytes
+    pub pos: u64 = 0
+    pub next_tag: u64 = 1
+}
+
+pub struct ImapResponse {
+    pub status: str // "OK" | "NO" | "BAD"
+    pub status_line: str
+    pub raw_body: str
+}
+
+priv fn escape_imap_quoted(s: str) -> str {
+    s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\r", "").replace("\n", "")
+}
+
+pub fn ImapClient.connect(
+    acc: MailAccountConfig,
+) -> ImapClient needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ada.auto.AdaError } {
+    if acc.username.is_empty() || acc.password.is_empty() {
+        fail .Config {
+            message: "missing username or password for mail account '${acc.id}'. Check ~/.config/ada/.env and ~/.config/ada/mail.toml."
+        }
+    }
+    let openssl_bin = ada.auto.find_in_path("openssl") ?? ""
+    if openssl_bin.is_empty() {
+        fail .Runtime { message: "openssl binary not found in PATH for IMAPS connection" }
+    }
+
+    let cmd = std.sys.command(openssl_bin)
+    std.sys.arg(mut cmd, "s_client")
+    std.sys.arg(mut cmd, "-quiet")
+    std.sys.arg(mut cmd, "-no_ign_eof")
+    std.sys.arg(mut cmd, "-servername")
+    std.sys.arg(mut cmd, acc.host)
+    std.sys.arg(mut cmd, "-connect")
+    std.sys.arg(mut cmd, "${acc.host}:${acc.port}")
+
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe
+        stdout: .Capture
+        stderr: .Null
+        own_group: false
+        reset_sigpipe: true
+        detached: false
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        _ => fail .Runtime { message: "failed launching openssl s_client to ${acc.host}:${acc.port}" }
+    }
+
+    let client = ImapClient {
+        child: move child
+        buf: std.bytes.Bytes.with_capacity(65_536)
+        pos: 0
+        next_tag: 1
+    }
+
+    // Read initial `* OK ...` server greeting.
+    let greeting = client.read_line_timeout(15_000) catch {
+        e => {
+            ImapClient.close(move client)
+            fail e
+        }
+    }
+    if !greeting.starts_with("* OK") {
+        ImapClient.close(move client)
+        fail .Runtime { message: "unexpected IMAP greeting from ${acc.host}: $greeting" }
+    }
+
+    // Authenticate (credentials piped over stdin, never in argv).
+    let u = escape_imap_quoted(acc.username)
+    let p = escape_imap_quoted(acc.password)
+    let login_res = client.command("LOGIN \"$u\" \"$p\"", 15_000) catch {
+        e => {
+            ImapClient.close(move client)
+            fail e
+        }
+    }
+    if login_res.status != "OK" {
+        ImapClient.close(move client)
+        fail .Runtime { message: "IMAP LOGIN failed for ${acc.username}: ${login_res.status_line}" }
+    }
+
+    client
+}
+
+pub fn ImapClient.close(move c: ImapClient) needs { std.sys.Process } {
+    let _ = try c.child.write_all(std.bytes.of_str("A9999 LOGOUT\r\n").view_of())
+    c.child.close_stdin()
+    let exited = c.child.wait_within(1_500_000_000) ?? .None
+    if exited.is_none() {
+        c.child.abort()
+    } else {
+        let _ = try c.child.close()
+    }
+}
+
+priv fn ImapClient.compact_buf(mut c: ImapClient) {
+    if c.pos == 0 { return }
+    if c.pos >= c.buf.len() {
+        c.buf.clear()
+        c.pos = 0
+        return
+    }
+    if c.pos >= 65_536 {
+        let rem = std.bytes.Bytes.with_capacity(c.buf.len() - c.pos)
+        let tail = c.buf.view_of()[c.pos..c.buf.len()]
+        rem.push_bytes(tail)
+        c.buf = move rem
+        c.pos = 0
+    }
+}
+
+priv fn ImapClient.fill_more(mut c: ImapClient, timeout_ms: u64) -> bool needs { std.sys.Process } fails { ada.auto.AdaError } {
+    c.compact_buf()
+    let chunk = std.bytes.Bytes.with_capacity(16_384)
+    let n = c.child.read_stdout_within(mut chunk, timeout_ms * 1_000_000) catch {
+        std.sys.IoError { kind, .. } if kind is std.sys.IoKind.TimedOut || kind is std.sys.IoKind.WouldBlock => return false
+        _ => fail .Runtime { message: "IMAP TLS read failed" }
+    }
+    if n == 0 { return false }
+    c.buf.push_bytes(chunk.view_of())
+    true
+}
+
+priv fn ImapClient.read_line_timeout(mut c: ImapClient, timeout_ms: u64) -> str needs { std.sys.Process, std.sys.Clock } fails { ada.auto.AdaError } {
+    let timer = std.time.Timer.start()
+    while timer.elapsed_ms() < timeout_ms {
+        let view = c.buf.view_of()
+        let found: Option<u64> = .None
+        for i in c.pos..view.len() {
+            if view[i] == '\n' {
+                found = .Some(i)
+                break
+            }
+        }
+        if found is .Some(nl) {
+            let end = if nl > c.pos && view[nl - 1] == '\r' { nl - 1 } else { nl }
+            let slice = view[c.pos..end]
+            let line = std.text.from_utf8_slice(slice) ?? lossy_ascii(slice)
+            c.pos = nl + 1
+            return line
+        }
+        let rem = timeout_ms - timer.elapsed_ms()
+        let wait = if rem < 500 { rem } else { 500 }
+        let got = c.fill_more(wait)?
+        if !got && timer.elapsed_ms() >= timeout_ms { break }
+    }
+    fail .Runtime { message: "timed out waiting for IMAP response line" }
+}
+
+priv fn ImapClient.read_exact_bytes(mut c: ImapClient, count: u64, timeout_ms: u64) -> Vec<u8> needs { std.sys.Process, std.sys.Clock } fails { ada.auto.AdaError } {
+    let timer = std.time.Timer.start()
+    while (c.buf.len() - c.pos) < count {
+        if timer.elapsed_ms() >= timeout_ms {
+            fail .Runtime { message: "timed out reading IMAP literal ($count bytes)" }
+        }
+        let rem = timeout_ms - timer.elapsed_ms()
+        let wait = if rem < 500 { rem } else { 500 }
+        let _ = c.fill_more(wait)?
+    }
+    let out: Vec<u8> = Vec.with_capacity(count)
+    let view = c.buf.view_of()
+    for i in c.pos..(c.pos + count) {
+        out.push(view[i])
+    }
+    c.pos += count
+    out
+}
+
+priv fn trailing_literal_len(line: str) -> Option<u64> {
+    if !line.ends_with("}") || line.len() < 3 { return .None }
+    let brace_idx: Option<u64> = .None
+    let i = line.len() - 2
+    loop {
+        let ch = line.byte(i)
+        if ch == '{' {
+            brace_idx = .Some(i)
+            break
+        }
+        if ch < '0' || ch > '9' { return .None }
+        if i == 0 { return .None }
+        i -= 1
+    }
+    let .Some(bpos) = brace_idx else { return .None }
+    let num_v: view str = line[(bpos + 1)..(line.len() - 1)]
+    let parsed: Option<u64> = try std.num.parse_u64(num_v.to_owned())
+    parsed
+}
+
+pub fn ImapClient.command(
+    mut c: ImapClient,
+    cmd_text: str,
+    timeout_ms: u64,
+) -> ImapResponse needs { std.sys.Process, std.sys.Clock } fails { ada.auto.AdaError } {
+    let tag_num = c.next_tag
+    c.next_tag += 1
+    let tag = "A$tag_num"
+    let wire = "$tag $cmd_text\r\n"
+
+    c.child.write_all(std.bytes.of_str(wire).view_of()) catch {
+        _ => fail .Runtime { message: "failed writing IMAP command" }
+    }
+
+    let body = std.bytes.Bytes.with_capacity(4096)
+    let tag_prefix = "$tag "
+    let timer = std.time.Timer.start()
+
+    while timer.elapsed_ms() < timeout_ms {
+        let rem = timeout_ms - timer.elapsed_ms()
+        let line = c.read_line_timeout(rem)?
+        if line.starts_with(tag_prefix) {
+            let after: view str = line[tag_prefix.len()..]
+            let rest = after.to_owned()
+            let status = if rest.starts_with("OK") {
+                "OK"
+            } else if rest.starts_with("NO") {
+                "NO"
+            } else {
+                "BAD"
+            }
+            return ImapResponse {
+                status: move status
+                status_line: move rest
+                raw_body: body.to_str() ?? ""
+            }
+        }
+        body.push_str(line)
+        body.push_byte('\n')
+
+        if trailing_literal_len(line) is .Some(lit_len) && lit_len > 0 {
+            let lit = c.read_exact_bytes(lit_len, rem)?
+            body.push_bytes(lit.view_of())
+        }
+    }
+    fail .Runtime { message: "timed out waiting for IMAP tagged response ($tag)" }
+}
+
+pub fn ImapClient.select_mailbox(mut c: ImapClient, mailbox: str) -> u64 needs { std.sys.Process, std.sys.Clock } fails { ada.auto.AdaError } {
+    let mb = escape_imap_quoted(mailbox)
+    let resp = c.command("SELECT \"$mb\"", 15_000)?
+    if resp.status != "OK" {
+        fail .Runtime { message: "IMAP SELECT $mailbox failed: ${resp.status_line}" }
+    }
+    let exists: u64 = 0
+    for line in resp.raw_body.lines() {
+        if line.starts_with("* ") && line.ends_with(" EXISTS") {
+            let parts = line.split(" ")
+            if parts.len() >= 2 {
+                let parsed: Option<u64> = try std.num.parse_u64(parts[1])
+                if parsed is .Some(n) { exists = n }
+            }
+        }
+    }
+    exists
+}
+
+pub fn ImapClient.search_all_uids(mut c: ImapClient) -> Vec<u64> needs { std.sys.Process, std.sys.Clock } fails { ada.auto.AdaError } {
+    let resp = c.command("UID SEARCH ALL", 30_000)?
+    if resp.status != "OK" {
+        fail .Runtime { message: "IMAP UID SEARCH ALL failed: ${resp.status_line}" }
+    }
+    let uids: Vec<u64> = []
+    for line in resp.raw_body.lines() {
+        if line.starts_with("* SEARCH") {
+            let parts = line.split(" ")
+            for i in 2..parts.len() {
+                let parsed: Option<u64> = try std.num.parse_u64(parts[i].trim())
+                if parsed is .Some(uid) { uids.push(uid) }
+            }
+        }
+    }
+    uids
+}
+
+/// Fetch Gmail metadata + headers for a batch of UIDs using BODY.PEEK (never marks read).
+pub fn ImapClient.fetch_headers_batch(
+    mut c: ImapClient,
+    uids: [u64],
+) -> Vec<MailMessage> needs { std.sys.Process, std.sys.Clock } fails { ada.auto.AdaError } {
+    if uids.is_empty() { return [] }
+    let uid_strs: Vec<str> = []
+    for u in uids { uid_strs.push(std.text.show(u)) }
+    let seq = std.text.join(uid_strs, ",")
+
+    let cmd = "UID FETCH $seq (UID X-GM-MSGID X-GM-THRID X-GM-LABELS BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE LIST-UNSUBSCRIBE AUTO-SUBMITTED PRECEDENCE CONTENT-LANGUAGE)])"
+    let resp = c.command(cmd, 45_000)?
+    if resp.status != "OK" {
+        fail .Runtime { message: "IMAP UID FETCH headers failed: ${resp.status_line}" }
+    }
+    parse_imap_fetch_headers(resp.raw_body)
+}
+
+/// Fetch a compact text snippet for one message without marking it as read.
+pub fn ImapClient.fetch_snippet(
+    mut c: ImapClient,
+    uid: u64,
+) -> str needs { std.sys.Process, std.sys.Clock } fails { ada.auto.AdaError } {
+    let resp = c.command("UID FETCH $uid (BODY.PEEK[TEXT]<0.1200>)", 15_000)?
+    if resp.status != "OK" { return "" }
+    let lines = resp.raw_body.lines()
+    let out: str = ""
+    let in_body: bool = false
+    for line in lines {
+        if !in_body {
+            if line.contains("BODY[TEXT]") {
+                in_body = true
+            }
+            continue
+        }
+        let trimmed = line.trim()
+        if trimmed == ")" { break }
+        if !trimmed.is_empty() {
+            out.push(trimmed)
+            out.push(" ")
+        }
+    }
+    ada.auto.clip_utf8(ada.auto.collapse_ws(strip_snippet_html(out)), 500)
+}
+
+/// Silently archive UIDs out of Gmail INBOX into All Mail (never moves to Trash).
+pub fn ImapClient.archive_uids(
+    mut c: ImapClient,
+    uids: Vec<u64>,
+    archive_mode: str,
+) -> u64 needs { std.sys.Process, std.sys.Clock } fails { ada.auto.AdaError } {
+    if uids.is_empty() { return 0 }
+    let total: u64 = 0
+    let idx: u64 = 0
+    while idx < uids.len() {
+        let end = if idx + 150 < uids.len() { idx + 150 } else { uids.len() }
+        let parts: Vec<str> = []
+        for k in idx..end {
+            parts.push(std.text.show(uids[k]))
+        }
+        let seq = std.text.join(parts, ",")
+        if archive_mode == "move_archive" {
+            let res = c.command("UID MOVE $seq \"Archive\"", 30_000)?
+            if res.status != "OK" {
+                fail .Runtime { message: "IMAP UID MOVE to Archive failed: ${res.status_line}" }
+            }
+        } else {
+            // Gmail IMAP Archive: mark \Deleted in INBOX and EXPUNGE -> removes \Inbox, keeps in All Mail.
+            let res = c.command("UID STORE $seq +FLAGS.SILENT (\\Deleted)", 30_000)?
+            if res.status != "OK" {
+                fail .Runtime { message: "IMAP UID STORE \\Deleted failed: ${res.status_line}" }
+            }
+            let exp = c.command("EXPUNGE", 30_000)?
+            if exp.status != "OK" {
+                fail .Runtime { message: "IMAP EXPUNGE failed: ${exp.status_line}" }
+            }
+        }
+        total += (end - idx)
+        idx = end
+    }
+    total
+}
+
+/// Restore an archived Gmail message back to INBOX using its X-GM-MSGID.
+pub fn ImapClient.unarchive_by_gm_msgid(
+    mut c: ImapClient,
+    all_mail_mailbox: str,
+    gm_msgid: str,
+) -> bool needs { std.sys.Process, std.sys.Clock } fails { ada.auto.AdaError } {
+    if gm_msgid.is_empty() { return false }
+    let _ = c.select_mailbox(all_mail_mailbox)?
+    let resp = c.command("UID SEARCH X-GM-MSGID $gm_msgid", 20_000)?
+    if resp.status != "OK" { return false }
+    let found_uid: Option<u64> = .None
+    for line in resp.raw_body.lines() {
+        if line.starts_with("* SEARCH") {
+            let parts = line.split(" ")
+            if parts.len() >= 3 {
+                let parsed: Option<u64> = try std.num.parse_u64(parts[2].trim())
+                if parsed is .Some(u) {
+                    found_uid = .Some(u)
+                    break
+                }
+            }
+        }
+    }
+    let .Some(uid) = found_uid else { return false }
+    let cp = c.command("UID COPY $uid \"INBOX\"", 20_000)?
+    cp.status == "OK"
+}
+
+// ---------------------------------------------------------------------------
+// Parsing helpers (IMAP FETCH response, RFC 5322 headers, RFC 2047 decoding)
+// ---------------------------------------------------------------------------
+
+priv fn lossy_ascii(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    for b in bytes {
+        if b < 128 {
+            out.push_byte(b)
+        } else {
+            out.push_byte('?')
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn strip_snippet_html(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let in_tag: bool = false
+    for b in std.bytes.of_str(raw) {
+        if b == '<' {
+            in_tag = true
+            out.push_byte(' ')
+        } else if b == '>' {
+            in_tag = false
+        } else if !in_tag {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? raw.clone()
+}
+
+pub fn parse_imap_fetch_headers(raw_body: str) -> Vec<MailMessage> {
+    let messages: Vec<MailMessage> = []
+    let lines = raw_body.lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i]
+        if line.starts_with("* ") && line.contains(" FETCH (") {
+            let uid = extract_token_u64(line, "UID ")
+            let gm_msgid = extract_token_word(line, "X-GM-MSGID ")
+            let gm_thrid = extract_token_word(line, "X-GM-THRID ")
+            let gm_labels = extract_paren_value(line, "X-GM-LABELS (")
+
+            let hdr_lines: Vec<str> = []
+            i += 1
+            while i < lines.len() {
+                let hl = lines[i]
+                if hl.starts_with("* ") && hl.contains(" FETCH (") {
+                    break
+                }
+                if hl.trim() == ")" {
+                    i += 1
+                    break
+                }
+                hdr_lines.push(hl.clone())
+                i += 1
+            }
+
+            if uid > 0 {
+                let msg = build_message_from_headers(uid, gm_msgid, gm_thrid, gm_labels, hdr_lines)
+                messages.push(move msg)
+            }
+            continue
+        }
+        i += 1
+    }
+    messages
+}
+
+priv fn extract_token_word(line: str, marker: str) -> str {
+    let idx = line.find(marker) catch { std.NotFound => return "" }
+    let start = idx + marker.len()
+    let end = start
+    while end < line.len() {
+        let c = line.byte(end)
+        if c == ' ' || c == ')' || c == '\r' || c == '\n' { break }
+        end += 1
+    }
+    if end <= start { return "" }
+    let v: view str = line[start..end]
+    v.to_owned()
+}
+
+priv fn extract_token_u64(line: str, marker: str) -> u64 {
+    let w = extract_token_word(line, marker)
+    let parsed: Option<u64> = try std.num.parse_u64(w)
+    parsed ?? 0
+}
+
+priv fn extract_paren_value(line: str, marker: str) -> str {
+    let idx = line.find(marker) catch { std.NotFound => return "" }
+    let start = idx + marker.len()
+    let close = line.find_from(")", start) catch { std.NotFound => return "" }
+    let v: view str = line[start..close]
+    v.to_owned()
+}
+
+priv fn unfold_headers(raw_lines: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in raw_lines {
+        let cleaned = raw.replace("\r", "")
+        if cleaned.is_empty() { continue }
+        let first = cleaned.byte(0)
+        if (first == ' ' || first == '\t') && !out.is_empty() {
+            let last_idx = out.len() - 1
+            let merged = "${out[last_idx]} ${cleaned.trim()}"
+            out[last_idx] = move merged
+        } else {
+            out.push(move cleaned)
+        }
+    }
+    out
+}
+
+priv fn build_message_from_headers(
+    uid: u64,
+    gm_msgid: str,
+    gm_thrid: str,
+    gm_labels: str,
+    raw_lines: Vec<str>,
+) -> MailMessage {
+    let unfolded = unfold_headers(raw_lines)
+    let from_raw: str = ""
+    let subject: str = ""
+    let date_raw: str = ""
+    let list_unsub: str = ""
+    let auto_sub: str = ""
+    let precedence: str = ""
+    let content_lang: str = ""
+
+    for line in unfolded {
+        let colon = line.find(":") catch { std.NotFound => continue }
+        let name_v: view str = line[0..colon]
+        let name = lower_ascii(name_v.trim())
+        let val_v: view str = line[(colon + 1)..]
+        let val = val_v.trim()
+        match name {
+            "from" => from_raw = decode_rfc2047(val)
+            "subject" => subject = decode_rfc2047(val)
+            "date" => date_raw = val
+            "list-unsubscribe" => list_unsub = val
+            "auto-submitted" => auto_sub = lower_ascii(val)
+            "precedence" => precedence = lower_ascii(val)
+            "content-language" => content_lang = lower_ascii(val)
+            _ => {}
+        }
+    }
+
+    let (email, domain) = extract_email_and_domain(from_raw)
+    MailMessage {
+        uid
+        gm_msgid: gm_msgid.clone()
+        gm_thrid: gm_thrid.clone()
+        gm_labels: gm_labels.clone()
+        from_raw: move from_raw
+        from_email: move email
+        from_domain: move domain
+        subject: move subject
+        date_raw: move date_raw
+        list_unsubscribe: move list_unsub
+        auto_submitted: move auto_sub
+        precedence: move precedence
+        content_language: move content_lang
+    }
+}
+
+pub fn lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for b in std.bytes.of_str(s) {
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Extract normalized lowercase (email, domain) from an RFC 5322 From header.
+pub fn extract_email_and_domain(from_raw: str) -> (str, str) {
+    let candidate = from_raw.trim()
+    let lt = candidate.find("<") catch { std.NotFound => candidate.len() }
+    if lt < candidate.len() {
+        let gt = candidate.find_from(">", lt + 1) catch { std.NotFound => candidate.len() }
+        if gt > lt + 1 && gt < candidate.len() {
+            let inner: view str = candidate[(lt + 1)..gt]
+            candidate = inner.trim()
+        }
+    }
+    let email = lower_ascii(candidate.replace("\"", "").trim())
+    let at = email.find("@") catch { std.NotFound => return (email, "") }
+    let dom_v: view str = email[(at + 1)..]
+    let dom = dom_v.trim()
+    (move email, move dom)
+}
+
+/// Decode RFC 2047 MIME encoded-words (`=?UTF-8?B?...?=` and `=?UTF-8?Q?...?=`).
+pub fn decode_rfc2047(input: str) -> str {
+    if !input.contains("=?") { return input.clone() }
+    let out: str = ""
+    let pos: u64 = 0
+    while pos < input.len() {
+        let start = input.find_from("=?", pos) catch {
+            std.NotFound => {
+                let tail: view str = input[pos..]
+                out.push(tail)
+                break
+            }
+        }
+        if start > pos {
+            let pre: view str = input[pos..start]
+            out.push(pre)
+        }
+        let q1 = input.find_from("?", start + 2) catch {
+            std.NotFound => {
+                let tail: view str = input[start..]
+                out.push(tail)
+                break
+            }
+        }
+        let q2 = input.find_from("?", q1 + 1) catch {
+            std.NotFound => {
+                let tail: view str = input[start..]
+                out.push(tail)
+                break
+            }
+        }
+        let end = input.find_from("?=", q2 + 1) catch {
+            std.NotFound => {
+                let tail: view str = input[start..]
+                out.push(tail)
+                break
+            }
+        }
+        let enc_v: view str = input[(q1 + 1)..q2]
+        let enc = lower_ascii(enc_v.to_owned())
+        let data_v: view str = input[(q2 + 1)..end]
+        let data = data_v.to_owned()
+
+        if enc == "b" {
+            let decoded = decode_base64_str(data)
+            out.push(decoded)
+        } else if enc == "q" {
+            let decoded = decode_q_encoding(data)
+            out.push(decoded)
+        } else {
+            let raw_v: view str = input[start..(end + 2)]
+            out.push(raw_v)
+        }
+        pos = end + 2
+    }
+    out
+}
+
+priv fn decode_q_encoding(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let bytes = std.bytes.of_str(s)
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == '_' {
+            out.push_byte(' ')
+            i += 1
+        } else if b == '=' && i + 2 < bytes.len() {
+            let hi = hex_nibble(bytes[i + 1])
+            let lo = hex_nibble(bytes[i + 2])
+            if hi < 16 && lo < 16 {
+                out.push_byte((hi * 16) + lo)
+                i += 3
+            } else {
+                out.push_byte(b)
+                i += 1
+            }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.to_str() ?? lossy_ascii(out.view_of())
+}
+
+priv fn hex_nibble(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { return b - '0' }
+    if b >= 'a' && b <= 'f' { return 10 + (b - 'a') }
+    if b >= 'A' && b <= 'F' { return 10 + (b - 'A') }
+    255
+}
+
+priv fn b64_val(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { return b - 'A' }
+    if b >= 'a' && b <= 'z' { return 26 + (b - 'a') }
+    if b >= '0' && b <= '9' { return 52 + (b - '0') }
+    if b == '+' { return 62 }
+    if b == '/' { return 63 }
+    255
+}
+
+priv fn decode_base64_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let acc: u32 = 0
+    let bits: u32 = 0
+    for b in std.bytes.of_str(s) {
+        if b == '=' { break }
+        let v = b64_val(b)
+        if v == 255 { continue }
+        acc = (acc << 6) | v.to_u32()
+        bits += 6
+        if bits >= 8 {
+            bits -= 8
+            let byte: u8 = ((acc >> bits) & 255).to_u8()
+            out.push_byte(byte)
+        }
+    }
+    out.to_str() ?? lossy_ascii(out.view_of())
+}

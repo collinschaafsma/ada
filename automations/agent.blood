@@ -1,0 +1,245 @@
+namespace ada.auto
+
+/// Format fetched items into a clean, token-efficient markdown block for `agy -p`.
+pub fn format_items_for_prompt(items: Vec<FetchedItem>) -> str {
+    if items.is_empty() { return "(No new items.)" }
+    let out: str = ""
+    let idx: u64 = 0
+    for item in items {
+        idx += 1
+        let who = if !item.author_handle.is_empty() {
+            let h = if item.author_handle.starts_with("@") {
+                item.author_handle.clone()
+            } else {
+                "@${item.author_handle}"
+            }
+            if !item.author.is_empty() { "${item.author} ($h)" } else { h }
+        } else if !item.author.is_empty() {
+            item.author.clone()
+        } else {
+            "Unknown"
+        }
+
+        let meta: Vec<str> = ["source: ${item.source}"]
+        if !item.created_at.is_empty() {
+            meta.push("time: ${item.created_at}")
+        }
+        if item.metrics.likes > 0 { meta.push("likes=${item.metrics.likes}") }
+        if item.metrics.reposts > 0 { meta.push("reposts=${item.metrics.reposts}") }
+        if item.metrics.replies > 0 { meta.push("replies=${item.metrics.replies}") }
+        if item.metrics.bookmarks > 0 { meta.push("bookmarks=${item.metrics.bookmarks}") }
+
+        out.push("### [$idx] $who — ${std.text.join(meta, " | ")}\n")
+        if !item.url.is_empty() {
+            out.push("URL: ${item.url}\n")
+        }
+        out.push(item.text.trim())
+        out.push("\n")
+
+        if item.quoted_tweet is .Some(qt) {
+            if !qt.text.is_empty() {
+                let qwho = if !qt.author_handle.is_empty() {
+                    "@${qt.author_handle}"
+                } else {
+                    qt.author.clone()
+                }
+                out.push("> Quoted ($qwho): ${qt.text}\n")
+                if !qt.url.is_empty() {
+                    out.push("> Quoted URL: ${qt.url}\n")
+                }
+            }
+        }
+        if !item.links.is_empty() {
+            out.push("Links: ${std.text.join(item.links, ", ")}\n")
+        }
+        out.push("\n")
+    }
+    out.trim()
+}
+
+pub fn build_full_prompt(
+    instructions: str,
+    job: JobConfig,
+    items: Vec<FetchedItem>,
+    previous_digest: Option<str>,
+    now_label: str,
+) -> str {
+    let sections: Vec<str> = [instructions.trim()]
+
+    if !now_label.is_empty() {
+        sections.push("## Run Context\nJob: ${job.name}\nCurrent local time: $now_label")
+    }
+
+    if job.agent.include_previous_digest {
+        if previous_digest is .Some(prev) && !prev.trim().is_empty() {
+            let clipped = clip_utf8(prev.trim(), 2500)
+            sections.push("## Previous Briefing Summary (avoid repeating unless there is a major update)\n$clipped")
+        }
+    }
+
+    if !items.is_empty() {
+        let count = items.len()
+        sections.push("## New Fetched Items ($count total)\n\n${format_items_for_prompt(items)}")
+    }
+
+    std.text.join(sections, "\n\n---\n\n")
+}
+
+/// Invoke headless `agy -p` (or `claude`/`codex`) with prompt piped cleanly via stdin.
+pub fn invoke_agent(
+    cfg: AppConfig,
+    job: JobConfig,
+    prompt_text: str,
+) -> AgentResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { AdaError } {
+    let provider = if !job.agent.provider.is_empty() {
+        job.agent.provider.clone()
+    } else if !cfg.agent.provider.is_empty() {
+        cfg.agent.provider.clone()
+    } else {
+        "agy"
+    }
+    let binary_name = if !job.agent.binary.is_empty() {
+        job.agent.binary.clone()
+    } else if !cfg.agent.binary.is_empty() {
+        cfg.agent.binary.clone()
+    } else {
+        provider.clone()
+    }
+    let model = if !job.agent.model.is_empty() { job.agent.model.clone() } else { cfg.agent.model.clone() }
+    let effort = if !job.agent.effort.is_empty() { job.agent.effort.clone() } else { cfg.agent.effort.clone() }
+    let timeout_sec = if job.agent.timeout_seconds > 0 {
+        job.agent.timeout_seconds
+    } else if cfg.agent.timeout_seconds > 0 {
+        cfg.agent.timeout_seconds
+    } else {
+        300
+    }
+
+    let resolved = find_in_path(binary_name) ?? ""
+    if resolved.is_empty() {
+        fail .Agent { message: "agent CLI binary '$binary_name' not found in PATH" }
+    }
+
+    let cmd = build_agent_command(provider, resolved, job, model, effort, timeout_sec, prompt_text)?
+    if !job.agent.workspace.is_empty() && (std.sys.Fs.exists(job.agent.workspace) ?? false) {
+        std.sys.in_dir(mut cmd, job.agent.workspace)
+    }
+    std.sys.timeout(mut cmd, (timeout_sec + 30) * 1_000_000_000)
+
+    let timer = std.time.Timer.start()
+    let out = if provider == "agy" {
+        std.sys.Process.run_status(cmd) catch {
+            std.sys.IoError { .. } => fail .Agent { message: "failed spawning $provider ($resolved)" }
+        }
+    } else {
+        let child = std.sys.spawn_stdin(cmd) catch {
+            std.sys.IoError { .. } => fail .Agent { message: "failed spawning $provider ($resolved)" }
+        }
+        let write_ok = try {
+            child.write_all(std.bytes.of_str(prompt_text).view_of())?
+            true
+        } catch {
+            _ => false
+        }
+        if !write_ok {
+            child.abort()
+            fail .Agent { message: "failed piping prompt to $provider stdin" }
+        }
+        child.close_stdin()
+        child.close() catch {
+            std.sys.IoError { .. } => fail .Agent { message: "failed waiting for $provider output" }
+        }
+    }
+    let duration_ms = timer.elapsed_ms()
+
+    if out.timed_out {
+        fail .Agent { message: "$provider timed out after ${timeout_sec}s for job '${job.id}'" }
+    }
+    let exit_code: u8 = match out.status {
+        .Code { code } => code
+        .Signal { number } => {
+            fail .Agent { message: "$provider killed by signal $number" }
+        }
+        .Unknown => 1
+    }
+    if exit_code != 0 {
+        let err_detail = if !out.stderr.trim().is_empty() { out.stderr.trim() } else { out.stdout.trim() }
+        fail .Agent { message: "$provider exited with status $exit_code: ${clip_utf8(err_detail, 800)}" }
+    }
+
+    let text = out.stdout.trim()
+    if text.is_empty() {
+        fail .Agent { message: "$provider returned empty output. stderr: ${clip_utf8(out.stderr.trim(), 400)}" }
+    }
+
+    AgentResult {
+        output: move text
+        duration_ms
+        provider: move provider
+        model: move model
+    }
+}
+
+priv fn build_agent_command(
+    provider: str,
+    binary: str,
+    job: JobConfig,
+    model: str,
+    effort: str,
+    timeout_sec: u64,
+    prompt_text: str,
+) -> std.sys.Command fails { AdaError } {
+    let cmd = std.sys.command(binary)
+    if provider == "agy" {
+        std.sys.arg(mut cmd, "--output-format")
+        std.sys.arg(mut cmd, "text")
+        if timeout_sec > 0 {
+            std.sys.arg(mut cmd, "--print-timeout")
+            std.sys.arg(mut cmd, "${timeout_sec}s")
+        }
+        if !model.is_empty() {
+            std.sys.arg(mut cmd, "--model")
+            std.sys.arg(mut cmd, model)
+        }
+        if !effort.is_empty() {
+            std.sys.arg(mut cmd, "--effort")
+            std.sys.arg(mut cmd, effort)
+        }
+        if job.agent.mode == "pipe" {
+            std.sys.arg(mut cmd, "--disable-slash-commands")
+        } else if job.agent.mode == "agentic" {
+            std.sys.arg(mut cmd, "--mode")
+            std.sys.arg(mut cmd, "auto")
+            if job.agent.sandbox {
+                std.sys.arg(mut cmd, "--sandbox")
+            }
+            if !job.agent.workspace.is_empty() {
+                std.sys.arg(mut cmd, "--add-dir")
+                std.sys.arg(mut cmd, job.agent.workspace)
+            }
+        }
+        // Keep single argv safely under Linux MAX_ARG_STRLEN (128 KiB).
+        let safe_prompt = clip_utf8(prompt_text, 110_000)
+        std.sys.arg(mut cmd, "--print")
+        std.sys.arg(mut cmd, safe_prompt)
+        return cmd
+    }
+    if provider == "claude" {
+        std.sys.arg(mut cmd, "-p")
+        if !model.is_empty() {
+            std.sys.arg(mut cmd, "--model")
+            std.sys.arg(mut cmd, model)
+        }
+        return cmd
+    }
+    if provider == "codex" {
+        std.sys.arg(mut cmd, "exec")
+        std.sys.arg(mut cmd, "-")
+        if !model.is_empty() {
+            std.sys.arg(mut cmd, "-m")
+            std.sys.arg(mut cmd, model)
+        }
+        return cmd
+    }
+    fail .Agent { message: "unsupported agent provider '$provider'" }
+}
