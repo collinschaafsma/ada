@@ -6,7 +6,8 @@ description: >-
   summarize X.com ("what's new on X", "AI news from X"), check AI research outside X ("what's
   new in AI", "AI research brief"), clean up or triage email ("clean up my personal inbox",
   "check what Ada archived", "undo an archived email", "subscription audit", "open loops"),
-  capture quick thoughts/errands/workouts ("capture ...", "log a ride/workout", "show my goals",
+  capture quick thoughts/errands/workouts ("capture ...", "brain dump", "jot this down",
+  "remind me to ...", "log a ride/workout", "new goal for this week", "show my goals",
   "weekly review"), add or study items in the learning queue ("add to learning queue", "deep
   dive"), open the Ada dashboard (`ada dash`), or add new modules/jobs to Ada.
 ---
@@ -106,7 +107,16 @@ Ada (`~/.local/bin/ada`) is a native Blood binary (`~/Projects/ada`) backed by S
   ada mail audit personal --ai                          # AI-grouped recurring charges & renewals audit
   ```
 
-### 3. Capture, Goals, Workouts, Learning & Weekly Agency Mirror
+### 3. Capture, Brain Dumps, Goals, Workouts, Learning & Weekly Agency Mirror
+
+When the user gives a **brain dump** ("here's a brain dump...", "jot this down...", "new goal for this week..."):
+- **Split multi-item brain dumps cleanly** into individual entries using the right Ada command instead of dumping one giant blob:
+  - Goals ("new goal for this week: ...") → `ada goals add "<title>" --area company|health|learning|personal --target "<timeframe>"`
+  - Workouts / rides ("went on a 45 min ride...") → `ada workout <cycling|dirtbike|gym|run|other> <minutes> "<notes>"`
+  - Papers / articles / topics to study → `ada learn add "<title or url>" --topic <tag>`
+  - Errands, ideas, BFS tasks, misc notes → one `ada cap "<item>" --kind <errand|bfs|health|learn|idea|note>` per distinct item
+- Confirm back in a short bullet list with the saved `#id`s so the user sees everything was filed cleanly.
+
 ```bash
 # Voice/CLI capture (auto-tags errand, bfs, health, learn, idea, note)
 ada cap "order brake pads for dirt bike"
