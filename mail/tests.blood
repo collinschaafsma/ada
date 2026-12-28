@@ -160,4 +160,8 @@ test "Google OAuth code extraction, Gmail API metadata, and Calendar JSON parsin
     assert events[0].summary == "Skills Platform Architecture Sync"
     assert events[0].attendee_emails.len() == 1
     assert events[0].attendee_emails[0] == "cofounder@bfs.inc"
+
+    let labels_json = r#"{"labels":[{"id":"INBOX","name":"INBOX"},{"id":"Label_42","name":"Receipts"}]}"#
+    assert find_gmail_label_id(labels_json, "receipts") == .Some("Label_42")
+    assert find_gmail_label_id(labels_json, "Missing").is_none()
 }

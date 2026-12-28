@@ -266,11 +266,60 @@ pub fn gmail_fetch_metadata(
     parse_gmail_api_message(body)
 }
 
-/// Silently archive Gmail message IDs via `batchModify` (removes INBOX label, keeps in All Mail).
+/// Find a Gmail label's ID by name (case-insensitive) from a `/users/me/labels` JSON response.
+pub fn find_gmail_label_id(labels_json: str, label_name: str) -> Option<str> {
+    let want = lower_ascii(label_name.trim())
+    if want.is_empty() { return .None }
+    let doc = std.json.Doc.parse(labels_json) catch { _ => return .None }
+    let root = doc.root()
+    let .Some(arr) = root.get("labels") else { return .None }
+    let it = arr.elems()
+    while it.next(arr) is .Some(lbl) {
+        let name = lower_ascii(match lbl.get("name") { .Some(v) => v.as_str() ?? "", .None => "" }.trim())
+        if name == want {
+            if lbl.get("id") is .Some(iv) {
+                let lid = iv.as_str() ?? ""
+                if !lid.is_empty() { return .Some(lid) }
+            }
+        }
+    }
+    .None
+}
+
+/// Look up an existing Gmail label by name, or create it if it doesn't exist yet.
+pub fn gmail_ensure_label_id(
+    cfg: ada.auto.AppConfig,
+    token: str,
+    label_name: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ada.auto.AdaError } {
+    let list_json = google_api_get(token, "https://gmail.googleapis.com/gmail/v1/users/me/labels")?
+    if find_gmail_label_id(list_json, label_name) is .Some(existing_id) {
+        return existing_id
+    }
+    let name_json = std.json.encode(label_name.trim())
+    let body = "{\"name\":$name_json,\"labelListVisibility\":\"labelShow\",\"messageListVisibility\":\"show\"}"
+    let created = google_api_post_json(
+        cfg,
+        token,
+        "https://gmail.googleapis.com/gmail/v1/users/me/labels",
+        body,
+    )?
+    let doc = std.json.Doc.parse(created) catch {
+        _ => fail .Runtime { message: "failed parsing created Gmail label response for '$label_name'" }
+    }
+    if doc.root().get("id") is .Some(iv) {
+        let lid = iv.as_str() ?? ""
+        if !lid.is_empty() { return lid }
+    }
+    fail .Runtime { message: "Gmail API did not return an id when creating label '$label_name'" }
+}
+
+/// Silently archive Gmail message IDs via `batchModify`, optionally applying an extra label (e.g. Receipts).
 pub fn gmail_archive_msg_ids(
     cfg: ada.auto.AppConfig,
     token: str,
     msg_ids: Vec<str>,
+    add_label_id: str = "",
 ) -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ada.auto.AdaError } {
     if msg_ids.is_empty() { return 0 }
     let total: u64 = 0
@@ -284,7 +333,12 @@ pub fn gmail_archive_msg_ids(
             }
         }
         if !encoded_ids.is_empty() {
-            let body = "{\"ids\":[${std.text.join(encoded_ids, ",")}],\"removeLabelIds\":[\"INBOX\"]}"
+            let add_part = if !add_label_id.is_empty() {
+                ",\"addLabelIds\":[${std.json.encode(add_label_id)}]"
+            } else {
+                ""
+            }
+            let body = "{\"ids\":[${std.text.join(encoded_ids, ",")}],\"removeLabelIds\":[\"INBOX\"]$add_part}"
             let _ = google_api_post_json(
                 cfg,
                 token,

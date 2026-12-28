@@ -92,6 +92,7 @@ Ada (`~/.local/bin/ada`) is a native Blood binary (`~/Projects/ada`) backed by S
   ada mail rules personal                         # list saved rules
   ada mail rules personal allow <email|domain>    # always keep in INBOX
   ada mail rules personal block <email|domain>    # always archive silently
+  ada mail rules work receipt <email|domain>      # archive + apply Receipts label (when receipts_label is set)
   ada mail rules personal remove <email|domain>   # remove rule (falls back to Tier 2)
   ```
 - **Safety rules**:

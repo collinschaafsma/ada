@@ -51,6 +51,7 @@ noise_domains = []
 # enabled = true
 # work_mode = true
 # calendar_enabled = true
+# receipts_label = "Receipts"
 # username = "$${WORK_EMAIL}"
 # oauth_client_id = "$${WORK_GOOGLE_CLIENT_ID}"
 # oauth_client_secret = "$${WORK_GOOGLE_CLIENT_SECRET}"
@@ -160,6 +161,7 @@ pub fn load_mail_config(cfg: ada.auto.AppConfig) -> MailConfig needs { std.sys.E
                 token_file: ada.auto.expand_env_str(tbl.get_str("token_file") ?? "", cfg.env_overrides)
                 calendar_enabled: tbl.get_bool("calendar_enabled") ?? ((tbl.get_str("backend") ?? "imap") == "gmail_api")
                 work_mode: tbl.get_bool("work_mode") ?? (acc_id == "work")
+                receipts_label: tbl.get_str("receipts_label") ?? ""
                 inbox_mailbox: tbl.get_str("inbox_mailbox") ?? "INBOX"
                 all_mail_mailbox: tbl.get_str("all_mail_mailbox") ?? "[Gmail]/All Mail"
                 archive_mode: tbl.get_str("archive_mode") ?? "gmail_expunge"

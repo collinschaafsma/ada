@@ -296,19 +296,25 @@ pub fn analyze_top_senders(
         } else {
             ""
         }
+        let receipt_note = if !acc.receipts_label.is_empty() {
+            "RECEIPTS: For dedicated vendor billing/receipt/invoice senders (e.g. Firecrawl, Exa, Google Cloud, Vercel, Stripe, AWS, Anthropic, SaaS receipts), classify as action=\"archive\", category=\"receipt\" so they get archived AND labeled '${acc.receipts_label}'. Exception: failed-payment or account-suspension alert senders should be action=\"keep\", category=\"important\"."
+        } else {
+            ""
+        }
 
         let prompt = """
-You are Ada, an email triage assistant helping clean up a messy personal inbox.
+You are Ada, an email triage assistant helping clean up an inbox.
 Classify each sender below into one of:
-- "archive": marketing, ads, newsletters, promotional blasts, automated notifications, social media alerts, shipping/retail spam, or misdirected Dutch mail.
-- "keep": real human personal contacts, important banking/tax/medical/legal/government/security senders, or anything that should ALWAYS stay in Inbox.
+- "archive": marketing, ads, newsletters, promotional blasts, automated notifications, social media alerts, cold sales outreach, routine paid receipts/invoices (if configured below), or misdirected Dutch mail.
+- "keep": real human personal/work contacts, co-founders, customers, investors, important banking/tax/medical/legal/government/security/failed-payment senders, or anything that should ALWAYS stay in Inbox.
 - "review": ambiguous senders where some emails matter and some don't (do NOT auto-archive by sender rule).
 
 $dutch_note
-Be conservative with "archive": only mark "archive" when the sender is clearly automated bulk/marketing/notification/Dutch noise.
+$receipt_note
+Be conservative with "archive": only mark "archive" when the sender is clearly automated bulk/marketing/notification/receipt/Dutch mail.
 
 Return ONLY a valid JSON array (no markdown fences, no commentary) with objects:
-[{"email":"...","action":"keep|archive|review","category":"human|important|promo|newsletter|notification|dutch","reason":"brief 3-8 word reason"}]
+[{"email":"...","action":"keep|archive|review","category":"human|important|receipt|promo|newsletter|notification|dutch","reason":"brief 3-8 word reason"}]
 
 Senders to classify:
 ${std.text.join(lines, "\n")}
@@ -405,15 +411,30 @@ pub fn clean_inbox_backlog(
 
     if !dry_run && !archive_uids.is_empty() {
         if acc.backend == "gmail_api" {
-            let msg_ids: Vec<str> = []
+            let receipt_ids: Vec<str> = []
+            let plain_ids: Vec<str> = []
             for pair in to_archive {
-                if !pair.0.gm_msgid.is_empty() { msg_ids.push(pair.0.gm_msgid.clone()) }
-            }
-            if verbose {
-                std.sys.Stdio.eprintln("[mail:${acc.id}] Archiving ${msg_ids.len()} messages silently via Gmail API...")
+                if pair.0.gm_msgid.is_empty() { continue }
+                if !acc.receipts_label.is_empty() && pair.1.category == "receipt" {
+                    receipt_ids.push(pair.0.gm_msgid.clone())
+                } else {
+                    plain_ids.push(pair.0.gm_msgid.clone())
+                }
             }
             let token = google_get_access_token(cfg, acc)?
-            let _ = gmail_archive_msg_ids(cfg, token, msg_ids)?
+            if !receipt_ids.is_empty() {
+                let lbl_id = gmail_ensure_label_id(cfg, token, acc.receipts_label)?
+                if verbose {
+                    std.sys.Stdio.eprintln("[mail:${acc.id}] Archiving ${receipt_ids.len()} receipt(s) with label '${acc.receipts_label}'...")
+                }
+                let _ = gmail_archive_msg_ids(cfg, token, receipt_ids, lbl_id)?
+            }
+            if !plain_ids.is_empty() {
+                if verbose {
+                    std.sys.Stdio.eprintln("[mail:${acc.id}] Archiving ${plain_ids.len()} message(s) silently via Gmail API...")
+                }
+                let _ = gmail_archive_msg_ids(cfg, token, plain_ids)?
+            }
         } else {
             if verbose {
                 std.sys.Stdio.eprintln("[mail:${acc.id}] Archiving ${archive_uids.len()} messages silently via IMAPS...")
@@ -573,18 +594,32 @@ priv fn triage_gmail_api_locked(
     }
 
     if !dry_run {
-        let archive_ids: Vec<str> = []
+        let receipt_ids: Vec<str> = []
+        let plain_ids: Vec<str> = []
         for pair in decisions {
             if pair.1.action == "archive" && !pair.0.gm_msgid.is_empty() {
-                archive_ids.push(pair.0.gm_msgid.clone())
+                if !acc.receipts_label.is_empty() && pair.1.category == "receipt" {
+                    receipt_ids.push(pair.0.gm_msgid.clone())
+                } else {
+                    plain_ids.push(pair.0.gm_msgid.clone())
+                }
             }
         }
-        if !archive_ids.is_empty() {
-            if verbose {
-                std.sys.Stdio.eprintln("[mail:${acc.id}] Silently archiving ${archive_ids.len()} message(s) via Gmail API...")
-            }
+        if !receipt_ids.is_empty() || !plain_ids.is_empty() {
             let token = google_get_access_token(cfg, acc)?
-            let _ = gmail_archive_msg_ids(cfg, token, archive_ids)?
+            if !receipt_ids.is_empty() {
+                let lbl_id = gmail_ensure_label_id(cfg, token, acc.receipts_label)?
+                if verbose {
+                    std.sys.Stdio.eprintln("[mail:${acc.id}] Archiving ${receipt_ids.len()} receipt(s) with label '${acc.receipts_label}'...")
+                }
+                let _ = gmail_archive_msg_ids(cfg, token, receipt_ids, lbl_id)?
+            }
+            if !plain_ids.is_empty() {
+                if verbose {
+                    std.sys.Stdio.eprintln("[mail:${acc.id}] Silently archiving ${plain_ids.len()} message(s) via Gmail API...")
+                }
+                let _ = gmail_archive_msg_ids(cfg, token, plain_ids)?
+            }
         }
 
         let _ = db.transaction { tx =>
@@ -749,8 +784,13 @@ priv fn classify_batch_with_agy(
     } else {
         ""
     }
+    let receipt_rule = if !acc.receipts_label.is_empty() {
+        "- Business/SaaS receipts, paid invoices, payment confirmations, and billing statements (e.g. Firecrawl, Exa, Google, Vercel, Stripe, AWS, Anthropic, etc.) MUST be action=\"archive\", category=\"receipt\" (Ada will archive AND apply the '${acc.receipts_label}' label). EXCEPTION: failed payments, overdue/declined cards, or suspended account alerts MUST be action=\"keep\", category=\"important\"."
+    } else {
+        ""
+    }
     let mode_header = if acc.work_mode {
-        "You are Ada, triaging a startup CTO's WORK inbox. Be EXTRA conservative: NEVER archive emails from co-founders, customers, prospects, investors, candidates, vendors, legal/accounting, GitHub/Linear/cloud outage alerts, calendar invites, or any real human conversation. Only archive unambiguous cold sales spam, generic SaaS marketing blasts, and promotional newsletters."
+        "You are Ada, triaging a startup CTO's WORK inbox. Be EXTRA conservative: NEVER archive emails from co-founders, customers, prospects, investors, candidates, vendors discussing work, legal/accounting, GitHub/Linear/cloud outage alerts, failed payments, calendar invites, or any real human conversation. Only archive unambiguous receipts/invoices (labeled Receipts), cold sales spam, generic SaaS marketing blasts, and promotional newsletters."
     } else {
         "You are Ada, my personal inbox triage assistant. Goal: archive noise silently so only real emails from real people and truly important alerts stay in my Inbox."
     }
@@ -759,14 +799,15 @@ priv fn classify_batch_with_agy(
 $mode_header
 
 Rules:
-- "keep": real human writing to me directly, personal replies/threads, security alerts/2FA codes, banking/tax/medical/legal/travel confirmations, or anything requiring my personal action.
-- "archive": marketing, ads, promos, newsletters, automated app notifications, social media digests, receipts from routine shopping spam, cold sales outreach.
+- "keep": real human writing to me directly, personal/work replies/threads, security alerts/2FA codes, failed payments/expiring cards, banking/tax/medical/legal/travel confirmations, or anything requiring my personal action.
+- "archive": marketing, ads, promos, newsletters, automated app notifications, social media digests, cold sales outreach, and routine receipts (if specified below).
+$receipt_rule
 $dutch_rule
 - "unsure": if there is ANY real doubt whether a human or important service needs my attention, use "unsure" (fail-safe: stays in Inbox!).
-- Set learn_sender=true ONLY when action="archive" AND the sender address is clearly an automated marketing/newsletter/notification/Dutch bulk sender (never on personal addresses or banks/airlines).
+- Set learn_sender=true ONLY when action="archive" AND the sender address is clearly an automated marketing/newsletter/notification/receipt/Dutch bulk sender (never on personal addresses or banks/airlines).
 
 Return ONLY a valid JSON array (no markdown fences, no prose):
-[{"uid":123,"action":"keep|archive|unsure","category":"human|important|promo|newsletter|notification|dutch","reason":"3-8 word reason","learn_sender":false}]
+[{"uid":123,"action":"keep|archive|unsure","category":"human|important|receipt|promo|newsletter|notification|dutch","reason":"3-8 word reason","learn_sender":false}]
 
 Emails:
 ${std.text.join(entries, "\n")}

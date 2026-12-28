@@ -25,7 +25,7 @@ Commands:
   analyze <account> [--top N] [--apply]  Use agy to classify top unknown senders into rules
   clean <account> [--dry-run] [-v]       Apply deterministic rules to archive INBOX backlog
   triage <account> [--dry-run] [-n N] [-v]  Run two-tier triage (rules + agy for unknown mail)
-  rules <account> [allow|block|remove] [email|domain]
+  rules <account> [allow|block|receipt|remove] [email|domain]
                                          List or manage per-account sender/domain rules
   log <account> [-n LIMIT]               Show recent triage audit log from SQLite
   undo <account> <action_id>             Restore an archived message back to INBOX
@@ -362,12 +362,25 @@ priv fn cmd_mail_rules(cfg: ada.auto.AppConfig, args: Vec<str>) -> u8 needs { st
         println_out("Saved ARCHIVE rule ($ptype): $pattern")
         return 0
     }
+    if verb == "receipt" || verb == "receipts" {
+        mail_db_upsert_rule(mut db, MailRule {
+            account_id: acc.id.clone()
+            pattern_type: ptype.clone()
+            pattern: pattern.clone()
+            action: "archive"
+            category: "receipt"
+            source: "user"
+            reason: "receipt/invoice (archive + Receipts label)"
+        })?
+        println_out("Saved RECEIPT rule ($ptype): $pattern")
+        return 0
+    }
     if verb == "remove" || verb == "delete" {
         let deleted = mail_db_delete_rule(mut db, acc.id, pattern)?
         println_out("Removed $deleted rule(s) matching $pattern")
         return 0
     }
-    fail .Config { message: "unknown rules verb '$verb' (use allow, block, or remove)" }
+    fail .Config { message: "unknown rules verb '$verb' (use allow, block, receipt, or remove)" }
 }
 
 priv fn cmd_mail_log(cfg: ada.auto.AppConfig, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { ada.auto.AdaError } {
