@@ -375,12 +375,31 @@ priv fn cmd_mail_rules(cfg: ada.auto.AppConfig, args: Vec<str>) -> u8 needs { st
         println_out("Saved RECEIPT rule ($ptype): $pattern")
         return 0
     }
+    if verb == "label" {
+        if args.len() < 4 {
+            fail .Config { message: "usage: ada mail rules ${acc.id} label <category> <email|domain>" }
+        }
+        let cat = lower_ascii(args[2].trim())
+        let lpat = lower_ascii(args[3].trim())
+        let lptype = if lpat.contains("@") { "email" } else { "domain" }
+        mail_db_upsert_rule(mut db, MailRule {
+            account_id: acc.id.clone()
+            pattern_type: lptype.clone()
+            pattern: lpat.clone()
+            action: "archive"
+            category: cat.clone()
+            source: "user"
+            reason: "archive + label category '$cat'"
+        })?
+        println_out("Saved LABELED ARCHIVE rule ($lptype, category=$cat): $lpat")
+        return 0
+    }
     if verb == "remove" || verb == "delete" {
         let deleted = mail_db_delete_rule(mut db, acc.id, pattern)?
         println_out("Removed $deleted rule(s) matching $pattern")
         return 0
     }
-    fail .Config { message: "unknown rules verb '$verb' (use allow, block, receipt, or remove)" }
+    fail .Config { message: "unknown rules verb '$verb' (use allow, block, receipt, label, or remove)" }
 }
 
 priv fn cmd_mail_log(cfg: ada.auto.AppConfig, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { ada.auto.AdaError } {

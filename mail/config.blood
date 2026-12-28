@@ -130,6 +130,27 @@ priv fn get_str_list(tbl: toml.Value, key: str, dotenv: Map<str, str>) -> Vec<st
     out
 }
 
+priv fn get_category_labels(tbl: toml.Value, dotenv: Map<str, str>) -> Map<str, str> needs { std.sys.Env } {
+    let out: Map<str, str> = Map.new()
+    if tbl.get_table("category_labels") is .Some(.Table { entries }) {
+        for entry in entries {
+            let k = to_lower_ascii(entry.key.trim())
+            if !k.is_empty() {
+                match entry.value {
+                    .Str { v: s } => {
+                        let lbl = ada.auto.expand_env_str(s, dotenv).trim()
+                        if !lbl.is_empty() {
+                            out.insert(move k, move lbl)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    out
+}
+
 pub fn load_mail_config(cfg: ada.auto.AppConfig) -> MailConfig needs { std.sys.Env, std.sys.Fs } fails { ada.auto.AdaError } {
     let path = mail_config_path(cfg)
     if !(std.sys.Fs.exists(path) ?? false) {
@@ -162,6 +183,7 @@ pub fn load_mail_config(cfg: ada.auto.AppConfig) -> MailConfig needs { std.sys.E
                 calendar_enabled: tbl.get_bool("calendar_enabled") ?? ((tbl.get_str("backend") ?? "imap") == "gmail_api")
                 work_mode: tbl.get_bool("work_mode") ?? (acc_id == "work")
                 receipts_label: tbl.get_str("receipts_label") ?? ""
+                category_labels: get_category_labels(tbl, cfg.env_overrides)
                 inbox_mailbox: tbl.get_str("inbox_mailbox") ?? "INBOX"
                 all_mail_mailbox: tbl.get_str("all_mail_mailbox") ?? "[Gmail]/All Mail"
                 archive_mode: tbl.get_str("archive_mode") ?? "gmail_expunge"

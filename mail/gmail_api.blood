@@ -79,12 +79,13 @@ pub fn google_api_get(
     out.stdout
 }
 
-/// Authenticated HTTPS POST JSON against Google APIs (Bearer token in chmod 600 temp file).
-pub fn google_api_post_json(
+/// Authenticated HTTPS POST with custom Content-Type against Google APIs (Bearer token in chmod 600 temp file).
+pub fn google_api_post_raw(
     cfg: ada.auto.AppConfig,
     token: str,
     url: str,
-    json_body: str,
+    content_type: str,
+    req_body: str,
 ) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ada.auto.AdaError } {
     let curl = ada.auto.find_in_path("curl") ?? ""
     if curl.is_empty() {
@@ -114,13 +115,13 @@ pub fn google_api_post_json(
     let cmd = std.sys.command(curl)
     std.sys.arg(mut cmd, "-fsS")
     std.sys.arg(mut cmd, "--max-time")
-    std.sys.arg(mut cmd, "30")
+    std.sys.arg(mut cmd, "60")
     std.sys.arg(mut cmd, "-X")
     std.sys.arg(mut cmd, "POST")
     std.sys.arg(mut cmd, "--config")
     std.sys.arg(mut cmd, hdr_path)
     std.sys.arg(mut cmd, "-H")
-    std.sys.arg(mut cmd, "Content-Type: application/json")
+    std.sys.arg(mut cmd, "Content-Type: $content_type")
     std.sys.arg(mut cmd, "--data-binary")
     std.sys.arg(mut cmd, "@-")
     std.sys.arg(mut cmd, url)
@@ -129,14 +130,14 @@ pub fn google_api_post_json(
         _ => fail .Runtime { message: "failed spawning curl for Google API POST" }
     }
     let wrote = try {
-        child.write_all(std.bytes.of_str(json_body).view_of())?
+        child.write_all(std.bytes.of_str(req_body).view_of())?
         true
     } catch {
         _ => false
     }
     if !wrote {
         child.abort()
-        fail .Runtime { message: "failed piping JSON body to curl" }
+        fail .Runtime { message: "failed piping POST body to curl" }
     }
     child.close_stdin()
     let out = child.close() catch {
@@ -147,6 +148,16 @@ pub fn google_api_post_json(
         fail .Runtime { message: "Google API POST failed: ${ada.auto.clip_utf8(out.stderr.trim(), 400)}" }
     }
     out.stdout
+}
+
+/// Authenticated HTTPS POST JSON against Google APIs.
+pub fn google_api_post_json(
+    cfg: ada.auto.AppConfig,
+    token: str,
+    url: str,
+    json_body: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ada.auto.AdaError } {
+    google_api_post_raw(cfg, token, url, "application/json", json_body)?
 }
 
 /// List all message IDs currently in Gmail INBOX (paginated).
@@ -264,6 +275,90 @@ pub fn gmail_fetch_metadata(
     let url = "https://gmail.googleapis.com/gmail/v1/users/me/messages/$msg_id?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Date&metadataHeaders=List-Unsubscribe&metadataHeaders=Auto-Submitted&metadataHeaders=Precedence&metadataHeaders=Content-Language"
     let body = google_api_get(token, url)?
     parse_gmail_api_message(body)
+}
+
+/// Parse a Gmail `/batch/gmail/v1` `multipart/mixed` response into MailMessages (skips non-200 sub-parts).
+pub fn parse_gmail_batch_response(resp_body: str) -> Vec<MailMessage> {
+    let out: Vec<MailMessage> = []
+    let norm = resp_body.replace("\r\n", "\n")
+    let trimmed_all = norm.trim()
+    if !trimmed_all.starts_with("--") {
+        return out
+    }
+    let lines_head = trimmed_all.split("\n")
+    if lines_head.is_empty() { return out }
+    let boundary = lines_head[0].trim()
+    if boundary.len() < 4 { return out }
+
+    let parts = norm.split(boundary)
+    for part in parts {
+        let p = part.trim()
+        if p.is_empty() || p == "--" || p.starts_with("--") {
+            continue
+        }
+        let sections = p.split("\n\n")
+        if sections.len() < 3 {
+            continue
+        }
+        let http_hdr = sections[1].trim()
+        if !http_hdr.starts_with("HTTP/") {
+            continue
+        }
+        let status_line = http_hdr.split("\n")[0]
+        if !status_line.contains(" 200") {
+            continue
+        }
+        let body_parts: Vec<str> = []
+        for s_idx in 2..sections.len() {
+            body_parts.push(sections[s_idx].clone())
+        }
+        let json_body = std.text.join(body_parts, "\n\n").trim()
+        if parse_gmail_api_message(json_body) is .Some(msg) {
+            out.push(move msg)
+        }
+    }
+    out
+}
+
+/// Fetch up to 40 Gmail message metadata payloads in a single HTTP `/batch/gmail/v1` POST.
+/// Returns `(parsed_messages, failed_ids)` so callers can backoff & retry any transient 429s.
+pub fn gmail_fetch_metadata_batch(
+    cfg: ada.auto.AppConfig,
+    token: str,
+    msg_ids: Vec<str>,
+) -> (Vec<MailMessage>, Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ada.auto.AdaError } {
+    if msg_ids.is_empty() {
+        return ([], [])
+    }
+    let boundary = "ada_gmail_batch_v1"
+    let b = std.text.Builder.new()
+    for mid in msg_ids {
+        b.push_str("--$boundary\r\n")
+        b.push_str("Content-Type: application/http\r\n\r\n")
+        b.push_str("GET /gmail/v1/users/me/messages/$mid?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Date&metadataHeaders=List-Unsubscribe&metadataHeaders=Auto-Submitted&metadataHeaders=Precedence&metadataHeaders=Content-Language HTTP/1.1\r\n\r\n")
+    }
+    b.push_str("--$boundary--\r\n")
+    let req_body = b.to_str()
+
+    let resp = google_api_post_raw(
+        cfg,
+        token,
+        "https://gmail.googleapis.com/batch/gmail/v1",
+        "multipart/mixed; boundary=$boundary",
+        req_body,
+    )?
+    let parsed = parse_gmail_batch_response(resp)
+    let got_ids: Set<str> = Set.new()
+    for m in parsed {
+        got_ids.insert(m.gm_msgid.clone())
+    }
+    let failed: Vec<str> = []
+    for mid in msg_ids {
+        if !got_ids.contains(mid) {
+            failed.push(mid.clone())
+        }
+    }
+    (move parsed, move failed)
 }
 
 /// Find a Gmail label's ID by name (case-insensitive) from a `/users/me/labels` JSON response.
@@ -404,26 +499,57 @@ pub fn scan_gmail_api_inbox(
     }
 
     let fetched: u64 = 0
-    let batch: Vec<MailMessage> = []
-    for i in 0..missing_ids.len() {
-        let mid = missing_ids[i]
-        if gmail_fetch_metadata(token, mid)? is .Some(msg) {
-            batch.push(move msg)
+    let pending: Vec<MailMessage> = []
+    let chunk_size: u64 = 20
+    let idx: u64 = 0
+    while idx < missing_ids.len() {
+        let t0 = std.time.wall_ns()
+        let end = if idx + chunk_size < missing_ids.len() { idx + chunk_size } else { missing_ids.len() }
+        let chunk: Vec<str> = []
+        for k in idx..end {
+            chunk.push(missing_ids[k].clone())
+        }
+        let (msgs, failed) = gmail_fetch_metadata_batch(cfg, token, chunk)?
+        for m in msgs {
+            pending.push(m.clone())
             fetched += 1
         }
-        if batch.len() >= 25 || i + 1 == missing_ids.len() {
-            if !batch.is_empty() {
-                let to_save = std.mem.take(mut batch)
+        // Retry any rate-limited sub-parts (HTTP 403/429) with backoff.
+        let retry_ids = failed
+        let attempt: u64 = 0
+        while !retry_ids.is_empty() && attempt < 6 {
+            attempt += 1
+            if verbose {
+                std.sys.Stdio.eprintln("[mail:${acc.id}] Rate-limited on ${retry_ids.len()} msg(s); backing off ${3 * attempt}s (attempt $attempt)...")
+            }
+            std.time.sleep(std.time.millis((3000 * attempt).to_i64()))
+            let (r_msgs, r_failed) = gmail_fetch_metadata_batch(cfg, token, retry_ids)?
+            for m in r_msgs {
+                pending.push(m.clone())
+                fetched += 1
+            }
+            retry_ids = r_failed
+        }
+
+        if pending.len() >= 100 || end == missing_ids.len() {
+            if !pending.is_empty() {
+                let to_save = std.mem.take(mut pending)
                 let _ = db.transaction { tx =>
                     let _ = mail_db_upsert_messages(mut tx, acc.id, to_save.clone())?
                 } catch {
                     _ => fail .Db { message: "failed saving Gmail API metadata batch" }
                 }
             }
-            if verbose && missing_ids.len() > 25 {
+            if verbose && missing_ids.len() > chunk_size {
                 std.sys.Stdio.eprintln("[mail:${acc.id}] Scanned $fetched / ${missing_ids.len()} new messages...")
             }
         }
+        // Pace below Gmail API's default 6,000 units/min/user ceiling (20 * 5 = 100 units -> >=1300ms/batch).
+        let elapsed_ms = (std.time.wall_ns() - t0) / 1_000_000
+        if elapsed_ms < 1300 && end < missing_ids.len() {
+            std.time.sleep(std.time.millis(1300 - elapsed_ms))
+        }
+        idx = end
     }
 
     (all_ids.len(), fetched)

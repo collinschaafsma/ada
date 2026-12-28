@@ -6,7 +6,67 @@ priv fn domain_matches(msg_domain: str, rule_domain: str) -> bool {
     msg_domain.ends_with(".$rule_domain")
 }
 
-/// Tier 1 deterministic classifier (0 tokens). VIP rules ALWAYS win over noise/TLD rules.
+/// Resolve which Gmail label (if any) should be applied when archiving a message with `category`.
+pub fn resolve_archive_label(acc: MailAccountConfig, category: str) -> str {
+    let cat = lower_ascii(category.trim())
+    if !cat.is_empty() {
+        let mapped = acc.category_labels.get(cat) catch { std.NotFound => "" }
+        if !mapped.is_empty() {
+            return mapped.clone()
+        }
+        if cat == "receipt" && !acc.receipts_label.is_empty() {
+            return acc.receipts_label.clone()
+        }
+    }
+    ""
+}
+
+/// Group archived Gmail API decisions by target label and execute `batchModify`.
+priv fn gmail_archive_decisions(
+    cfg: ada.auto.AppConfig,
+    acc: MailAccountConfig,
+    decisions: Vec<(MailMessage, TriageDecision)>,
+    verbose: bool,
+) -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { ada.auto.AdaError } {
+    let label_order: Vec<str> = []
+    let grouped: Map<str, Vec<str>> = Map.new()
+    for pair in decisions {
+        if pair.1.action != "archive" || pair.0.gm_msgid.is_empty() { continue }
+        let lbl = resolve_archive_label(acc, pair.1.category)
+        if grouped.contains_str(lbl) {
+            let existing = grouped.get(lbl) catch { std.NotFound => [] }
+            let ids = existing.clone()
+            ids.push(pair.0.gm_msgid.clone())
+            grouped.insert(lbl.clone(), move ids)
+        } else {
+            label_order.push(lbl.clone())
+            grouped.insert(lbl.clone(), [pair.0.gm_msgid.clone()])
+        }
+    }
+    if label_order.is_empty() { return 0 }
+    let token = google_get_access_token(cfg, acc)?
+    let total: u64 = 0
+    for lbl in label_order {
+        let ids = grouped.get(lbl) catch { std.NotFound => [] }
+        if !ids.is_empty() {
+            if lbl.is_empty() {
+                if verbose {
+                    std.sys.Stdio.eprintln("[mail:${acc.id}] Silently archiving ${ids.len()} message(s) via Gmail API...")
+                }
+                total += gmail_archive_msg_ids(cfg, token, ids.clone())?
+            } else {
+                let lbl_id = gmail_ensure_label_id(cfg, token, lbl)?
+                if verbose {
+                    std.sys.Stdio.eprintln("[mail:${acc.id}] Archiving ${ids.len()} message(s) with label '$lbl'...")
+                }
+                total += gmail_archive_msg_ids(cfg, token, ids.clone(), lbl_id)?
+            }
+        }
+    }
+    total
+}
+
+/// Tier 1 deterministic classifier (0 tokens). Exact-email rules override domain-wide rules; VIPs beat generic noise/TLDs.
 pub fn classify_deterministic(
     acc: MailAccountConfig,
     rules: Vec<MailRule>,
@@ -15,7 +75,7 @@ pub fn classify_deterministic(
     let email = lower_ascii(msg.from_email)
     let dom = lower_ascii(msg.from_domain)
 
-    // 1. Explicit VIPs in mail.toml always keep.
+    // 1. Exact VIP senders in mail.toml always keep.
     if !email.is_empty() && acc.vip_senders.contains(email) {
         return .Some(TriageDecision {
             uid: msg.uid
@@ -25,6 +85,43 @@ pub fn classify_deterministic(
             rule_source: "vip"
         })
     }
+
+    // 2. Exact email DB `keep` rules.
+    for r in rules {
+        if r.action == "keep" && r.pattern_type == "email" && !email.is_empty() && email == r.pattern {
+            return .Some(TriageDecision {
+                uid: msg.uid
+                action: "keep"
+                category: if r.category.is_empty() { "human" } else { r.category.clone() }
+                reason: if r.reason.is_empty() { "allowed sender rule" } else { r.reason.clone() }
+                rule_source: "rule"
+            })
+        }
+    }
+
+    // 3. Exact noise senders in mail.toml or exact email DB `archive` rules (overrides vip_domains, e.g. bot@company.com).
+    if !email.is_empty() && acc.noise_senders.contains(email) {
+        return .Some(TriageDecision {
+            uid: msg.uid
+            action: "archive"
+            category: "noise"
+            reason: "noise sender in mail.toml"
+            rule_source: "rule"
+        })
+    }
+    for r in rules {
+        if r.action == "archive" && r.pattern_type == "email" && !email.is_empty() && email == r.pattern {
+            return .Some(TriageDecision {
+                uid: msg.uid
+                action: "archive"
+                category: if r.category.is_empty() { "noise" } else { r.category.clone() }
+                reason: if r.reason.is_empty() { "archived sender rule" } else { r.reason.clone() }
+                rule_source: "rule"
+            })
+        }
+    }
+
+    // 4. VIP domains in mail.toml (e.g. company teammates).
     for vd in acc.vip_domains {
         if domain_matches(dom, vd) {
             return .Some(TriageDecision {
@@ -37,19 +134,9 @@ pub fn classify_deterministic(
         }
     }
 
-    // 2. DB `keep` rules (exact email, then domain).
+    // 5. Domain DB `keep` rules.
     for r in rules {
-        if r.action != "keep" { continue }
-        if r.pattern_type == "email" && !email.is_empty() && email == r.pattern {
-            return .Some(TriageDecision {
-                uid: msg.uid
-                action: "keep"
-                category: if r.category.is_empty() { "human" } else { r.category.clone() }
-                reason: if r.reason.is_empty() { "allowed sender rule" } else { r.reason.clone() }
-                rule_source: "rule"
-            })
-        }
-        if r.pattern_type == "domain" && domain_matches(dom, r.pattern) {
+        if r.action == "keep" && r.pattern_type == "domain" && domain_matches(dom, r.pattern) {
             return .Some(TriageDecision {
                 uid: msg.uid
                 action: "keep"
@@ -60,16 +147,7 @@ pub fn classify_deterministic(
         }
     }
 
-    // 3. Explicit noise senders/domains in mail.toml.
-    if !email.is_empty() && acc.noise_senders.contains(email) {
-        return .Some(TriageDecision {
-            uid: msg.uid
-            action: "archive"
-            category: "noise"
-            reason: "noise sender in mail.toml"
-            rule_source: "rule"
-        })
-    }
+    // 6. Noise domains in mail.toml & domain DB `archive` rules.
     for nd in acc.noise_domains {
         if domain_matches(dom, nd) {
             return .Some(TriageDecision {
@@ -81,20 +159,8 @@ pub fn classify_deterministic(
             })
         }
     }
-
-    // 4. DB `archive` rules (exact email, then domain).
     for r in rules {
-        if r.action != "archive" { continue }
-        if r.pattern_type == "email" && !email.is_empty() && email == r.pattern {
-            return .Some(TriageDecision {
-                uid: msg.uid
-                action: "archive"
-                category: if r.category.is_empty() { "noise" } else { r.category.clone() }
-                reason: if r.reason.is_empty() { "archived sender rule" } else { r.reason.clone() }
-                rule_source: "rule"
-            })
-        }
-        if r.pattern_type == "domain" && domain_matches(dom, r.pattern) {
+        if r.action == "archive" && r.pattern_type == "domain" && domain_matches(dom, r.pattern) {
             return .Some(TriageDecision {
                 uid: msg.uid
                 action: "archive"
@@ -306,7 +372,7 @@ pub fn analyze_top_senders(
 You are Ada, an email triage assistant helping clean up an inbox.
 Classify each sender below into one of:
 - "archive": marketing, ads, newsletters, promotional blasts, automated notifications, social media alerts, cold sales outreach, routine paid receipts/invoices (if configured below), or misdirected Dutch mail.
-- "keep": real human personal/work contacts, co-founders, customers, investors, important banking/tax/medical/legal/government/security/failed-payment senders, or anything that should ALWAYS stay in Inbox.
+- "keep": real human personal/work contacts, co-founders, customers, investors, OTP/2FA/magic-link login senders, important banking/tax/medical/legal/government/security/failed-payment senders, or anything that should ALWAYS stay in Inbox.
 - "review": ambiguous senders where some emails matter and some don't (do NOT auto-archive by sender rule).
 
 $dutch_note
@@ -411,30 +477,7 @@ pub fn clean_inbox_backlog(
 
     if !dry_run && !archive_uids.is_empty() {
         if acc.backend == "gmail_api" {
-            let receipt_ids: Vec<str> = []
-            let plain_ids: Vec<str> = []
-            for pair in to_archive {
-                if pair.0.gm_msgid.is_empty() { continue }
-                if !acc.receipts_label.is_empty() && pair.1.category == "receipt" {
-                    receipt_ids.push(pair.0.gm_msgid.clone())
-                } else {
-                    plain_ids.push(pair.0.gm_msgid.clone())
-                }
-            }
-            let token = google_get_access_token(cfg, acc)?
-            if !receipt_ids.is_empty() {
-                let lbl_id = gmail_ensure_label_id(cfg, token, acc.receipts_label)?
-                if verbose {
-                    std.sys.Stdio.eprintln("[mail:${acc.id}] Archiving ${receipt_ids.len()} receipt(s) with label '${acc.receipts_label}'...")
-                }
-                let _ = gmail_archive_msg_ids(cfg, token, receipt_ids, lbl_id)?
-            }
-            if !plain_ids.is_empty() {
-                if verbose {
-                    std.sys.Stdio.eprintln("[mail:${acc.id}] Archiving ${plain_ids.len()} message(s) silently via Gmail API...")
-                }
-                let _ = gmail_archive_msg_ids(cfg, token, plain_ids)?
-            }
+            let _ = gmail_archive_decisions(cfg, acc, to_archive, verbose)?
         } else {
             if verbose {
                 std.sys.Stdio.eprintln("[mail:${acc.id}] Archiving ${archive_uids.len()} messages silently via IMAPS...")
@@ -594,33 +637,7 @@ priv fn triage_gmail_api_locked(
     }
 
     if !dry_run {
-        let receipt_ids: Vec<str> = []
-        let plain_ids: Vec<str> = []
-        for pair in decisions {
-            if pair.1.action == "archive" && !pair.0.gm_msgid.is_empty() {
-                if !acc.receipts_label.is_empty() && pair.1.category == "receipt" {
-                    receipt_ids.push(pair.0.gm_msgid.clone())
-                } else {
-                    plain_ids.push(pair.0.gm_msgid.clone())
-                }
-            }
-        }
-        if !receipt_ids.is_empty() || !plain_ids.is_empty() {
-            let token = google_get_access_token(cfg, acc)?
-            if !receipt_ids.is_empty() {
-                let lbl_id = gmail_ensure_label_id(cfg, token, acc.receipts_label)?
-                if verbose {
-                    std.sys.Stdio.eprintln("[mail:${acc.id}] Archiving ${receipt_ids.len()} receipt(s) with label '${acc.receipts_label}'...")
-                }
-                let _ = gmail_archive_msg_ids(cfg, token, receipt_ids, lbl_id)?
-            }
-            if !plain_ids.is_empty() {
-                if verbose {
-                    std.sys.Stdio.eprintln("[mail:${acc.id}] Silently archiving ${plain_ids.len()} message(s) via Gmail API...")
-                }
-                let _ = gmail_archive_msg_ids(cfg, token, plain_ids)?
-            }
-        }
+        let _ = gmail_archive_decisions(cfg, acc, decisions, verbose)?
 
         let _ = db.transaction { tx =>
             for pair in decisions {
@@ -799,7 +816,7 @@ priv fn classify_batch_with_agy(
 $mode_header
 
 Rules:
-- "keep": real human writing to me directly, personal/work replies/threads, security alerts/2FA codes, failed payments/expiring cards, banking/tax/medical/legal/travel confirmations, or anything requiring my personal action.
+- "keep": real human writing to me directly, personal/work replies/threads, security alerts/2FA/OTP/magic-link login emails, failed payments/expiring cards, banking/tax/medical/legal/travel confirmations, or anything requiring my personal action.
 - "archive": marketing, ads, promos, newsletters, automated app notifications, social media digests, cold sales outreach, and routine receipts (if specified below).
 $receipt_rule
 $dutch_rule

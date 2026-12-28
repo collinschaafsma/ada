@@ -164,4 +164,33 @@ test "Google OAuth code extraction, Gmail API metadata, and Calendar JSON parsin
     let labels_json = r#"{"labels":[{"id":"INBOX","name":"INBOX"},{"id":"Label_42","name":"Receipts"}]}"#
     assert find_gmail_label_id(labels_json, "receipts") == .Some("Label_42")
     assert find_gmail_label_id(labels_json, "Missing").is_none()
+
+    let batch_resp = "--batch_xyz123\r\nContent-Type: application/http\r\nContent-ID: <response-1>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"id\":\"19abc\",\"threadId\":\"19abc\",\"labelIds\":[\"INBOX\"],\"snippet\":\"Your Vercel receipt\",\"payload\":{\"headers\":[{\"name\":\"From\",\"value\":\"billing@vercel.com\"},{\"name\":\"Subject\",\"value\":\"Receipt for BFS\"}]}}\r\n--batch_xyz123\r\nContent-Type: application/http\r\nContent-ID: <response-2>\r\n\r\nHTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\n\r\n{\"error\":{\"code\":429}}\r\n--batch_xyz123--\r\n"
+    let bmsgs = parse_gmail_batch_response(batch_resp)
+    assert bmsgs.len() == 1
+    assert bmsgs[0].gm_msgid == "19abc"
+    assert bmsgs[0].from_email == "billing@vercel.com"
+
+    // Exact-email archive rule overrides vip_domains (e.g. bot@company.com while teammates stay VIP).
+    let cat_map: Map<str, str> = Map.new()
+    cat_map.insert("bot", "BotAlerts")
+    let wacc = MailAccountConfig {
+        id: "work"
+        name: "Work"
+        receipts_label: "Receipts"
+        category_labels: move cat_map
+        vip_domains: ["company.example"]
+    }
+    let wrules: Vec<MailRule> = [
+        MailRule { account_id: "work", pattern_type: "email", pattern: "bot@company.example", action: "archive", category: "bot", source: "user" },
+    ]
+    let bot_msg = MailMessage { uid: 1, from_email: "bot@company.example", from_domain: "company.example" }
+    let human_msg = MailMessage { uid: 2, from_email: "founder@company.example", from_domain: "company.example" }
+    let bot_dec = classify_deterministic(wacc, wrules, bot_msg)
+    let human_dec = classify_deterministic(wacc, wrules, human_msg)
+    assert bot_dec is .Some(d) && d.action == "archive" && d.category == "bot"
+    assert human_dec is .Some(d) && d.action == "keep" && d.rule_source == "vip"
+    assert resolve_archive_label(wacc, "bot") == "BotAlerts"
+    assert resolve_archive_label(wacc, "receipt") == "Receipts"
+    assert resolve_archive_label(wacc, "promo") == ""
 }

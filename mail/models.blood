@@ -15,6 +15,7 @@ pub struct MailAccountConfig {
     pub calendar_enabled: bool = false
     pub work_mode: bool = false
     pub receipts_label: str = ""
+    pub category_labels: Map<str, str> = Map.new()
     pub inbox_mailbox: str = "INBOX"
     pub all_mail_mailbox: str = "[Gmail]/All Mail"
     pub archive_mode: str = "gmail_expunge" // "gmail_expunge" | "move_archive"

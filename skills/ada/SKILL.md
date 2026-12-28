@@ -87,13 +87,14 @@ Ada (`~/.local/bin/ada`) is a native Blood binary (`~/Projects/ada`) backed by S
   ada mail log personal -n 30
   ada mail undo personal <action_id>
   ```
-- **Manage sender/domain rules** (VIP `allow` rules always override noise and `.nl`/Dutch rules):
+- **Manage sender/domain rules** (exact-email rules override domain-wide rules; VIP `allow` rules override noise and `.nl`/Dutch rules):
   ```bash
-  ada mail rules personal                         # list saved rules
-  ada mail rules personal allow <email|domain>    # always keep in INBOX
-  ada mail rules personal block <email|domain>    # always archive silently
-  ada mail rules work receipt <email|domain>      # archive + apply Receipts label (when receipts_label is set)
-  ada mail rules personal remove <email|domain>   # remove rule (falls back to Tier 2)
+  ada mail rules personal                               # list saved rules
+  ada mail rules personal allow <email|domain>          # always keep in INBOX
+  ada mail rules personal block <email|domain>          # always archive silently
+  ada mail rules work receipt <email|domain>            # archive + apply Receipts label (when receipts_label is set)
+  ada mail rules work label <category> <email|domain>   # archive + apply custom Gmail label from [accounts.<id>.category_labels]
+  ada mail rules personal remove <email|domain>         # remove rule (falls back to Tier 2)
   ```
 - **Safety rules**:
   - Never delete emails — Ada only archives silently out of `INBOX` into `[Gmail]/All Mail`.
