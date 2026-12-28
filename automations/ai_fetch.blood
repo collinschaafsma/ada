@@ -1,0 +1,326 @@
+namespace ada.auto
+
+priv fn curl_get(curl_bin: str, url: str, timeout_sec: str) -> Result<str, str> needs { std.sys.Process } {
+    let cmd = std.sys.command(curl_bin)
+    std.sys.arg(mut cmd, "-fsSL")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, timeout_sec)
+    std.sys.arg(mut cmd, "-A")
+    std.sys.arg(mut cmd, "ada-ai-research/0.1")
+    std.sys.arg(mut cmd, url)
+
+    let out = std.sys.Process.run_status(cmd) catch {
+        _ => return .Err("failed spawning curl for $url")
+    }
+    let ok = match out.status { .Code { code } => code == 0, _ => false }
+    if !ok {
+        return .Err("curl failed for $url: ${clip_utf8(out.stderr.trim(), 200)}")
+    }
+    .Ok(out.stdout)
+}
+
+priv fn lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for b in std.bytes.of_str(s) {
+        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32) } else { out.push_byte(b) }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn is_ai_hn_story(title: str, url: str) -> bool {
+    let hay = lower_str("$title $url")
+    let needles: Vec<str> = [
+        " ai ", "ai:", "llm", "gpt", "claude", "gemini", "openai", "anthropic",
+        "deepmind", "deepseek", "qwen", "llama", "mistral", "hugging face",
+        "huggingface", "arxiv", "transformer", "diffusion", "neural", "vllm",
+        "ollama", "machine learning", "reinforcement learning", "fine-tuning",
+        "post-training", "reasoning model", "coding agent", "ai agent",
+        "agentic", "mcp", "inference", "quantiz", "multimodal", "embedding",
+        "benchmark", "open weights", "open-weight", "cuda", "triton", "pytorch",
+        "mlx", "gguf", "karpathy", "willison", "raschka", "xai", "grok", "sglang",
+    ]
+    let padded = " $hay "
+    for kw in needles {
+        if padded.contains(kw) { return true }
+    }
+    false
+}
+
+/// Parse Hugging Face Daily Papers JSON (`https://huggingface.co/api/daily_papers`).
+pub fn parse_hf_daily_papers(json_text: str, limit: u64) -> Vec<FetchedItem> {
+    let doc = std.json.Doc.parse(json_text) catch { _ => return [] }
+    let root = doc.root()
+    let out: Vec<FetchedItem> = []
+    let it = root.elems()
+    while it.next(root) is .Some(entry) {
+        if limit > 0 && out.len() >= limit { break }
+        let .Some(paper) = entry.get("paper") else { continue }
+        let pid = match paper.get("id") { .Some(v) => v.as_str() ?? "", .None => "" }
+        let title = match paper.get("title") { .Some(v) => v.as_str() ?? "", .None => "" }.trim()
+        if pid.is_empty() || title.is_empty() { continue }
+
+        let summary = match paper.get("ai_summary") {
+            .Some(v) => v.as_str() ?? ""
+            .None => match paper.get("summary") { .Some(v) => v.as_str() ?? "", .None => "" }
+        }
+        let upvotes: u64 = match paper.get("upvotes") { .Some(v) => v.as_u64() ?? 0, .None => 0 }
+        let submitted = match paper.get("submittedOnDailyAt") {
+            .Some(v) => v.as_str() ?? ""
+            .None => match paper.get("publishedAt") { .Some(v) => v.as_str() ?? "", .None => "" }
+        }
+        let gh_repo = match paper.get("githubRepo") { .Some(v) => v.as_str() ?? "", .None => "" }
+
+        let authors: Vec<str> = []
+        if paper.get("authors") is .Some(a_arr) {
+            let ait = a_arr.elems()
+            while ait.next(a_arr) is .Some(a) {
+                if authors.len() >= 3 { break }
+                if a.get("name") is .Some(nv) {
+                    let an = nv.as_str() ?? ""
+                    if !an.is_empty() { authors.push(move an) }
+                }
+            }
+        }
+        let author_str = std.text.join(authors, ", ")
+        let links: Vec<str> = ["https://arxiv.org/abs/$pid"]
+        if !gh_repo.is_empty() { links.push(gh_repo) }
+
+        let body = if !summary.trim().is_empty() {
+            "$title\n${clip_utf8(collapse_ws(summary), 600)}"
+        } else {
+            title.clone()
+        }
+
+        out.push(FetchedItem {
+            item_key: "hf-paper:$pid"
+            source: "HF Daily Papers"
+            text: move body
+            author: move author_str
+            url: "https://huggingface.co/papers/$pid"
+            created_at: parse_x_timestamp_iso(submitted)
+            metrics: ItemMetrics { likes: upvotes }
+            links: move links
+        })
+    }
+    out
+}
+
+/// Parse Hugging Face Trending Models JSON (`https://huggingface.co/api/models?sort=trendingScore`).
+pub fn parse_hf_trending_models(json_text: str, limit: u64) -> Vec<FetchedItem> {
+    let doc = std.json.Doc.parse(json_text) catch { _ => return [] }
+    let root = doc.root()
+    let out: Vec<FetchedItem> = []
+    let it = root.elems()
+    while it.next(root) is .Some(m) {
+        if limit > 0 && out.len() >= limit { break }
+        let mid = match m.get("id") { .Some(v) => v.as_str() ?? "", .None => "" }
+        if mid.is_empty() { continue }
+        let likes: u64 = match m.get("likes") { .Some(v) => v.as_u64() ?? 0, .None => 0 }
+        let downloads: u64 = match m.get("downloads") { .Some(v) => v.as_u64() ?? 0, .None => 0 }
+        let score: u64 = match m.get("trendingScore") { .Some(v) => v.as_u64() ?? 0, .None => 0 }
+        let task = match m.get("pipeline_tag") { .Some(v) => v.as_str() ?? "", .None => "" }
+        let lib = match m.get("library_name") { .Some(v) => v.as_str() ?? "", .None => "" }
+        let created = match m.get("createdAt") { .Some(v) => v.as_str() ?? "", .None => "" }
+
+        let arxiv_links: Vec<str> = []
+        if m.get("tags") is .Some(tags) {
+            let tit = tags.elems()
+            while tit.next(tags) is .Some(tv) {
+                let tag = tv.as_str() ?? ""
+                if tag.starts_with("arxiv:") && tag.len() > 6 {
+                    let aid: view str = tag[6..]
+                    arxiv_links.push("https://arxiv.org/abs/${aid.to_owned()}")
+                }
+            }
+        }
+
+        let details = "Trending HF model: $mid"
+        if !task.is_empty() { details.push(" | task: $task") }
+        if !lib.is_empty() { details.push(" | library: $lib") }
+        details.push(" | trendingScore=$score, likes=$likes, downloads=$downloads")
+
+        out.push(FetchedItem {
+            item_key: "hf-model:$mid"
+            source: "HF Trending Models"
+            text: move details
+            author: mid.clone()
+            url: "https://huggingface.co/$mid"
+            created_at: parse_x_timestamp_iso(created)
+            metrics: ItemMetrics { likes: likes, bookmarks: score }
+            links: move arxiv_links
+        })
+    }
+    out
+}
+
+/// Parse Hacker News Algolia JSON and keep AI/ML/LLM stories.
+pub fn parse_hn_ai_stories(json_text: str, limit: u64) -> Vec<FetchedItem> {
+    let doc = std.json.Doc.parse(json_text) catch { _ => return [] }
+    let root = doc.root()
+    let .Some(hits) = root.get("hits") else { return [] }
+
+    let out: Vec<FetchedItem> = []
+    let it = hits.elems()
+    while it.next(hits) is .Some(h) {
+        if limit > 0 && out.len() >= limit { break }
+        let oid = match h.get("objectID") { .Some(v) => v.as_str() ?? "", .None => "" }
+        let title = match h.get("title") { .Some(v) => v.as_str() ?? "", .None => "" }.trim()
+        let url = match h.get("url") { .Some(v) => v.as_str() ?? "", .None => "" }.trim()
+        if oid.is_empty() || title.is_empty() { continue }
+        if !is_ai_hn_story(title, url) { continue }
+
+        let author = match h.get("author") { .Some(v) => v.as_str() ?? "", .None => "" }
+        let points: u64 = match h.get("points") { .Some(v) => v.as_u64() ?? 0, .None => 0 }
+        let comments: u64 = match h.get("num_comments") { .Some(v) => v.as_u64() ?? 0, .None => 0 }
+        let created = match h.get("created_at") { .Some(v) => v.as_str() ?? "", .None => "" }
+
+        let hn_url = "https://news.ycombinator.com/item?id=$oid"
+        let links: Vec<str> = if !url.is_empty() { [url.clone(), hn_url.clone()] } else { [hn_url.clone()] }
+        let primary_url = if !url.is_empty() { url } else { hn_url }
+
+        out.push(FetchedItem {
+            item_key: "hn:$oid"
+            source: "Hacker News (AI)"
+            text: "$title ($points points, $comments comments)"
+            author: move author
+            url: move primary_url
+            created_at: parse_x_timestamp_iso(created)
+            metrics: ItemMetrics { likes: points, replies: comments }
+            links: move links
+        })
+    }
+    out
+}
+
+/// Filter arXiv RSS items by user keywords so the firehose stays high-signal.
+pub fn filter_arxiv_items(
+    move raw_items: Vec<FetchedItem>,
+    keywords: Vec<str>,
+    limit: u64,
+) -> Vec<FetchedItem> {
+    let lower_kws: Vec<str> = []
+    for k in keywords {
+        let lk = lower_str(k.trim())
+        if !lk.is_empty() { lower_kws.push(move lk) }
+    }
+
+    let out: Vec<FetchedItem> = []
+    for item in move raw_items {
+        if limit > 0 && out.len() >= limit { break }
+        if lower_kws.is_empty() {
+            out.push(move item)
+            continue
+        }
+        let hay = lower_str(item.text)
+        let matched: bool = false
+        for kw in lower_kws {
+            if hay.contains(kw) {
+                matched = true
+                break
+            }
+        }
+        if matched {
+            out.push(move item)
+        }
+    }
+    out
+}
+
+/// Multi-source AI research & engineering fetcher:
+/// combines HF Daily Papers + HF Trending Models + HN AI stories + filtered arXiv + lab/practitioner RSS feeds.
+pub fn fetch_ai_research(job: JobConfig) -> FetchResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { AdaError } {
+    let curl = find_in_path("curl") ?? ""
+    if curl.is_empty() {
+        fail .Runtime { message: "curl not found in PATH for ai_research fetcher" }
+    }
+
+    let now_ts = std.sys.Clock.wall()
+    let cutoff_ns: i64 = if job.fetch.max_age_hours > 0 {
+        now_ts.ns - (job.fetch.max_age_hours.to_i64() * 3600 * 1_000_000_000)
+    } else {
+        0
+    }
+
+    let seen: Set<str> = Set.new()
+    let items: Vec<FetchedItem> = []
+    let warnings: Vec<str> = []
+
+    // 1. Hugging Face Daily Papers
+    if job.fetch.hf_papers_limit > 0 {
+        let url = "https://huggingface.co/api/daily_papers?limit=${job.fetch.hf_papers_limit}"
+        match curl_get(curl, url, "20") {
+            .Ok(body) => {
+                for item in move parse_hf_daily_papers(body, job.fetch.hf_papers_limit) {
+                    if seen.insert(item.item_key.clone()) { items.push(move item) }
+                }
+            }
+            .Err(msg) => warnings.push("HF Daily Papers: $msg")
+        }
+    }
+
+    // 2. Hugging Face Trending Models
+    if job.fetch.hf_models_limit > 0 {
+        let url = "https://huggingface.co/api/models?sort=trendingScore&limit=${job.fetch.hf_models_limit}"
+        match curl_get(curl, url, "20") {
+            .Ok(body) => {
+                for item in move parse_hf_trending_models(body, job.fetch.hf_models_limit) {
+                    if seen.insert(item.item_key.clone()) { items.push(move item) }
+                }
+            }
+            .Err(msg) => warnings.push("HF Trending Models: $msg")
+        }
+    }
+
+    // 3. Hacker News AI/ML stories above point threshold within max_age_hours
+    if job.fetch.hn_limit > 0 {
+        let since_sec: i64 = (now_ts.ns / 1_000_000_000) - ((if job.fetch.max_age_hours > 0 { job.fetch.max_age_hours } else { 36 }).to_i64() * 3600)
+        let url = "https://hn.algolia.com/api/v1/search_by_date?tags=story&numericFilters=points%3E${job.fetch.hn_min_points},created_at_i%3E$since_sec&hitsPerPage=80"
+        match curl_get(curl, url, "20") {
+            .Ok(body) => {
+                for item in move parse_hn_ai_stories(body, job.fetch.hn_limit) {
+                    if seen.insert(item.item_key.clone()) { items.push(move item) }
+                }
+            }
+            .Err(msg) => warnings.push("Hacker News AI: $msg")
+        }
+    }
+
+    // 4. Keyword-filtered arXiv RSS
+    if !job.fetch.arxiv_url.is_empty() && job.fetch.arxiv_limit > 0 {
+        match curl_get(curl, job.fetch.arxiv_url, "25") {
+            .Ok(xml_text) => {
+                let raw = parse_feed_xml(std.bytes.of_str(xml_text).view_of(), "arXiv (filtered)")
+                let kept = filter_arxiv_items(move raw, job.fetch.arxiv_keywords, job.fetch.arxiv_limit)
+                for item in move kept {
+                    if seen.insert(item.item_key.clone()) { items.push(move item) }
+                }
+            }
+            .Err(msg) => warnings.push("arXiv RSS: $msg")
+        }
+    }
+
+    // 5. Lab & practitioner RSS/Atom feeds
+    for feed in job.fetch.feeds {
+        if feed.url.is_empty() { continue }
+        match curl_get(curl, feed.url, "20") {
+            .Ok(xml_text) => {
+                let parsed = parse_feed_xml(std.bytes.of_str(xml_text).view_of(), feed.name)
+                for item in move parsed {
+                    if cutoff_ns > 0 && !item.created_at.is_empty() {
+                        if (try std.time.parse_rfc3339(item.created_at)) is .Ok(ts) {
+                            if ts.ns < cutoff_ns { continue }
+                        }
+                    }
+                    if seen.insert(item.item_key.clone()) { items.push(move item) }
+                }
+            }
+            .Err(msg) => warnings.push("RSS '${feed.name}': $msg")
+        }
+    }
+
+    if job.fetch.max_items > 0 && items.len() > job.fetch.max_items {
+        items.truncate(job.fetch.max_items)
+    }
+
+    FetchResult { items: move items, warnings: move warnings }
+}

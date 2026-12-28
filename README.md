@@ -3,6 +3,7 @@
 Ada is a native, local-first personal assistant written in **[Blood](https://blood-lang.org/)** (`v0.0.25`) — zero Python, zero Node, zero Playwright. It compiles to a single native ELF binary (`~/.local/bin/ada`) that:
 
 - Drives local Chromium directly over raw TCP + RFC 6455 WebSocket **Chrome DevTools Protocol (CDP)** to collect X.com timelines/lists into daily AI briefings
+- Pulls **AI Research & Engineering** developments outside X via a native multi-source fetcher (Hugging Face Daily Papers & Trending Models APIs, OpenAI/DeepMind/Google Research/Hugging Face/Anthropic blogs, Simon Willison/Raschka/Interconnects/Latent Space/Import AI/Lil'Log, HN AI stories >100 pts, and keyword-filtered arXiv)
 - Connects to **Gmail / IMAP** over OpenSSL TLS to scan, analyze, and silently archive inbox noise every 3 hours with a two-tier rules + LLM engine and 1-command undo
 - Persists state, deduplication, sender rules, and audit logs in pure-Blood SQLite (`bsqlite`)
 - Orchestrates headless `agy -p` (plus `claude` / `codex`) and manages `systemd --user` timers
@@ -20,6 +21,7 @@ Ada is a native, local-first personal assistant written in **[Blood](https://blo
 │   ├── db.blood               # Pure-Blood `bsqlite` runs, dedupe items, KV memory
 │   ├── cdp.blood              # Pure-Blood TCP + RFC 6455 WebSocket Chromium CDP client
 │   ├── x_fetch.blood          # X.com GraphQL interceptor, DOM fallback, login & cookie seeding
+│   ├── ai_fetch.blood         # Multi-source AI fetcher (HF Papers/Models, HN AI, arXiv, blogs)
 │   ├── extra_fetch.blood      # RSS/Atom (`xml.Scanner`) + shell-command fetchers
 │   ├── agent.blood            # Headless `agy -p` / `claude` / `codex` invocation
 │   ├── email.blood            # `md.to_html` + RFC 5322 MIME + OpenSSL `curl` SMTP

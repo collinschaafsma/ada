@@ -12,6 +12,9 @@ pub fn run_fetcher(
     if kind == "x_browser" {
         return fetch_x_browser(cfg, job)?
     }
+    if kind == "ai_research" {
+        return fetch_ai_research(job)?
+    }
     if kind == "rss" {
         return fetch_rss(job)?
     }

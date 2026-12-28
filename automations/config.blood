@@ -87,6 +87,13 @@ pub struct FetchConfig {
     pub max_age_hours: u64 = 18
     pub max_items: u64 = 120
     pub min_engagement: u64 = 0
+    pub hf_papers_limit: u64 = 15
+    pub hf_models_limit: u64 = 12
+    pub hn_min_points: u64 = 100
+    pub hn_limit: u64 = 15
+    pub arxiv_url: str = ""
+    pub arxiv_keywords: Vec<str> = []
+    pub arxiv_limit: u64 = 12
 }
 
 pub struct AgentConfig {
@@ -438,6 +445,15 @@ pub fn load_job_file(path: str, dotenv: Map<str, str>) -> JobConfig needs { std.
         if ft.get_int("max_age_hours") is .Some(v) && v >= 0 { fetch.max_age_hours = v.to_u64() }
         if ft.get_int("max_items") is .Some(v) && v >= 0 { fetch.max_items = v.to_u64() }
         if ft.get_int("min_engagement") is .Some(v) && v >= 0 { fetch.min_engagement = v.to_u64() }
+        if ft.get_int("hf_papers_limit") is .Some(v) && v >= 0 { fetch.hf_papers_limit = v.to_u64() }
+        if ft.get_int("hf_models_limit") is .Some(v) && v >= 0 { fetch.hf_models_limit = v.to_u64() }
+        if ft.get_int("hn_min_points") is .Some(v) && v >= 0 { fetch.hn_min_points = v.to_u64() }
+        if ft.get_int("hn_limit") is .Some(v) && v >= 0 { fetch.hn_limit = v.to_u64() }
+        if ft.get_str("arxiv_url") is .Some(v) { fetch.arxiv_url = expand_env_str(v, dotenv) }
+        if ft.get_int("arxiv_limit") is .Some(v) && v >= 0 { fetch.arxiv_limit = v.to_u64() }
+        if ft.get_array("arxiv_keywords") is .Some(kw_arr) {
+            fetch.arxiv_keywords = extract_str_array(kw_arr, dotenv)
+        }
 
         if ft.get_array("targets") is .Some(t_arr) {
             for t_val in t_arr {
@@ -706,6 +722,143 @@ Omit any section that has nothing genuinely worth reading in this batch. If lite
 """
 }
 
+pub fn starter_ai_research_job_toml() -> str {
+    """
+id = "ai-research-digest"
+name = "AI Research & Engineering Brief"
+description = "Daily morning brief of AI research papers, open-weight models, lab blogs, practitioner essays, and HN AI discussions"
+enabled = true
+
+# Daily morning brief at 7:30 AM local time (Persistent=true catches up after sleep)
+schedule = [
+  "*-*-* 07:30:00",
+]
+randomized_delay_sec = 180
+
+[fetch]
+type = "ai_research"
+max_age_hours = 36
+max_items = 100
+
+# 1. Hugging Face Daily Papers & Trending Models APIs
+hf_papers_limit = 15
+hf_models_limit = 12
+
+# 2. Hacker News AI/ML stories above point threshold
+hn_min_points = 100
+hn_limit = 15
+
+# 3. Keyword-filtered arXiv cs.AI + cs.CL + cs.LG
+arxiv_url = "https://rss.arxiv.org/rss/cs.AI+cs.CL+cs.LG"
+arxiv_limit = 12
+arxiv_keywords = [
+  "agent",
+  "reasoning",
+  "reinforcement learning",
+  "post-training",
+  "inference",
+  "quantization",
+  "coding",
+  "tool use",
+  "memory",
+  "benchmark",
+  "distillation",
+  "multimodal",
+]
+
+# 4. Primary Lab & Frontier Blogs
+[[fetch.feeds]]
+name = "OpenAI News"
+url = "https://openai.com/news/rss.xml"
+
+[[fetch.feeds]]
+name = "Google DeepMind"
+url = "https://deepmind.google/blog/rss.xml"
+
+[[fetch.feeds]]
+name = "Google Research"
+url = "https://research.google/blog/rss/"
+
+[[fetch.feeds]]
+name = "Hugging Face Blog"
+url = "https://huggingface.co/blog/feed.xml"
+
+[[fetch.feeds]]
+name = "Anthropic News"
+url = "https://raw.githubusercontent.com/Olshansk/rss-feeds/main/feeds/feed_anthropic_news.xml"
+
+[[fetch.feeds]]
+name = "Anthropic Engineering"
+url = "https://raw.githubusercontent.com/Olshansk/rss-feeds/main/feeds/feed_anthropic_engineering.xml"
+
+[[fetch.feeds]]
+name = "Anthropic Research"
+url = "https://raw.githubusercontent.com/Olshansk/rss-feeds/main/feeds/feed_anthropic_research.xml"
+
+# 5. Top Practitioner & Synthesis Blogs
+[[fetch.feeds]]
+name = "Simon Willison"
+url = "https://simonwillison.net/atom/everything/"
+
+[[fetch.feeds]]
+name = "Sebastian Raschka (Ahead of AI)"
+url = "https://magazine.sebastianraschka.com/feed"
+
+[[fetch.feeds]]
+name = "Nathan Lambert (Interconnects)"
+url = "https://www.interconnects.ai/feed"
+
+[[fetch.feeds]]
+name = "Latent Space"
+url = "https://www.latent.space/feed"
+
+[[fetch.feeds]]
+name = "Import AI"
+url = "https://importai.substack.com/feed"
+
+[[fetch.feeds]]
+name = "Lil'Log (Lilian Weng)"
+url = "https://lilianweng.github.io/index.xml"
+
+[agent]
+mode = "pipe"
+effort = "medium"
+timeout_seconds = 300
+prompt_file = "prompts/ai-research-digest.md"
+include_previous_digest = true
+
+[deliver]
+type = ["email"]
+to = "" # Falls back to [smtp].default_to in config.toml
+subject = "Ada · AI Research & Engineering Brief — {{date}}"
+skip_if_empty = true
+notify_on_error = true
+"""
+}
+
+pub fn starter_ai_research_prompt_md() -> str {
+    """
+You are Ada, my personal AI research and engineering editor. Your job is to synthesize the last day's primary AI developments outside of X.com — curated research papers (Hugging Face Daily Papers & filtered arXiv), trending open-weight models, frontier lab blogs, top practitioner essays, and high-signal Hacker News discussions — into one crisp, deeply informative morning briefing.
+
+## Rules
+1. **Prioritize substance over hype**: Focus on real model releases, architectural breakthroughs, training/inference tricks, practical agent/coding insights, benchmarks, and concrete engineering takeaways.
+2. **Synthesize & deduplicate**: If a release or paper appears across multiple sources (e.g., HF Daily Papers + HN + Simon Willison), merge them into ONE sharp entry linking both the primary source and the best commentary.
+3. **Explain WHY it matters**: For papers and open-weight drops, state the core idea, concrete numbers/specs, and practical implication in 1-2 tight sentences — don't just copy abstracts.
+4. **Always link primary sources**: Include clickable Markdown links to arXiv, Hugging Face, blog posts, GitHub repos, and HN threads.
+5. **No repeats**: If a "Previous Briefing Summary" is provided below, do not re-report items already covered unless there is a meaningful update.
+6. **Target a 3-5 minute morning read** — dense with insight, zero fluff.
+
+## Output Structure
+- **TL;DR** — 3 to 5 bullets capturing the biggest developments today.
+- **Frontier Lab & Industry Releases** — New models, API/SDK launches, official lab research posts (OpenAI, Anthropic, DeepMind, Hugging Face, etc.).
+- **Standout Research Papers** — Top 3 to 6 genuinely interesting papers from HF Daily Papers & filtered arXiv (with plain-English "why it matters" + links).
+- **Open-Weight Models & Developer Tools** — Notable trending Hugging Face models, inference/quantization releases, and engineering tooling.
+- **Practitioner Deep Dives & HN Pulse** — Best essays from Simon Willison, Raschka, Interconnects, Latent Space, Import AI, and top Hacker News technical discussions.
+
+Omit any section that has nothing truly worth reading in today's batch.
+"""
+}
+
 pub fn init_config_dir(cfg: AppConfig, force: bool) -> Vec<str> needs { std.sys.Fs } fails { AdaError } {
     let dirs: Vec<str> = [
         cfg.config_dir.clone(),
@@ -729,6 +882,8 @@ pub fn init_config_dir(cfg: AppConfig, force: bool) -> Vec<str> needs { std.sys.
         (std.path.join(cfg.config_dir, ".env.example"), starter_env_example()),
         (std.path.join(cfg.jobs_dir(), "x-ai-digest.toml"), starter_x_job_toml()),
         (std.path.join(cfg.prompts_dir(), "x-ai-digest.md"), starter_x_prompt_md()),
+        (std.path.join(cfg.jobs_dir(), "ai-research-digest.toml"), starter_ai_research_job_toml()),
+        (std.path.join(cfg.prompts_dir(), "ai-research-digest.md"), starter_ai_research_prompt_md()),
     ]
     for pair in files {
         let p = pair.0.clone()

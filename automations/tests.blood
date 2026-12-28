@@ -9,13 +9,16 @@ test "init and load starter config" {
         let data_dir = std.path.join(tmp.path(), "data")
         let cfg = load_app_config(.Some(cfg_dir), .Some(data_dir))?
         let created = init_config_dir(cfg, false)?
-        assert created.len() == 4
+        assert created.len() == 6
 
         let jobs = load_all_jobs(cfg)?
-        assert jobs.len() == 1
-        assert jobs[0].id == "x-ai-digest"
-        assert jobs[0].fetch.kind == "x_browser"
-        assert jobs[0].schedule.len() == 2
+        assert jobs.len() == 2
+        let x_job = load_job(cfg, "x-ai-digest")?
+        assert x_job.fetch.kind == "x_browser"
+        assert x_job.schedule.len() == 2
+        let ai_job = load_job(cfg, "ai-research-digest")?
+        assert ai_job.fetch.kind == "ai_research"
+        assert ai_job.fetch.feeds.len() >= 10
     }
 }
 
@@ -221,15 +224,16 @@ test "systemd sync and lossless TOML toggle" {
 
         let jobs = load_all_jobs(cfg)?
         let r1 = sync_systemd_timers(cfg, jobs, .Some(sdir.clone()), false, false)?
-        assert r1.written.len() == 1
-        assert r1.written[0] == "ada-x-ai-digest.timer"
+        assert r1.written.len() == 2
         assert std.sys.Fs.exists(std.path.join(sdir, "ada-x-ai-digest.service"))?
+        assert std.sys.Fs.exists(std.path.join(sdir, "ada-ai-research-digest.timer"))?
         assert std.sys.Fs.exists(unmanaged)?
 
         let job_path = std.path.join(cfg.jobs_dir(), "x-ai-digest.toml")
         set_job_enabled_in_file(job_path, false)?
         let jobs2 = load_all_jobs(cfg)?
-        assert !jobs2[0].enabled
+        let x_after = load_job(cfg, "x-ai-digest")?
+        assert !x_after.enabled
 
         let r2 = sync_systemd_timers(cfg, jobs2, .Some(sdir), false, false)?
         assert r2.disabled.len() == 1
@@ -306,4 +310,33 @@ test "end to end runner pipeline with mocked fetch and agent" {
         assert iter_run.status == "dry_run"
         assert iter_run.items_used == 1
     }
+}
+
+test "parse HF Daily Papers, HF Trending Models, HN AI, and filter arXiv" {
+    let hf_papers = r#"[{"paper":{"id":"2612.40074","title":"Test Paper","ai_summary":"A fast reasoning method.","upvotes":42,"submittedOnDailyAt":"2026-12-27T00:00:00.000Z","githubRepo":"https://github.com/org/paper","authors":[{"name":"Alice"},{"name":"Bob"}]}}]"#
+    let papers = parse_hf_daily_papers(hf_papers, 10)
+    assert papers.len() == 1
+    assert papers[0].item_key == "hf-paper:2612.40074"
+    assert papers[0].metrics.likes == 42
+    assert papers[0].links.len() == 2
+
+    let hf_models = r#"[{"id":"zai-org/GLM-5.4","likes":1080,"trendingScore":880,"downloads":14124,"pipeline_tag":"text-generation","library_name":"transformers","tags":["arxiv:2602.15763"],"createdAt":"2026-12-01T12:44:53.000Z"}]"#
+    let models = parse_hf_trending_models(hf_models, 10)
+    assert models.len() == 1
+    assert models[0].item_key == "hf-model:zai-org/GLM-5.4"
+    assert models[0].links.len() == 1
+
+    let hn = r#"{"hits":[{"objectID":"101","title":"New open-weight LLM inference engine","url":"https://example.com/llm","author":"alice","points":310,"num_comments":95,"created_at":"2026-12-27T15:00:00Z"},{"objectID":"102","title":"My sourdough bread recipe","url":"https://example.com/bread","author":"bob","points":250,"num_comments":40,"created_at":"2026-12-27T15:00:00Z"}]}"#
+    let stories = parse_hn_ai_stories(hn, 10)
+    assert stories.len() == 1
+    assert stories[0].item_key == "hn:101"
+
+    let raw_arxiv: Vec<FetchedItem> = [
+        FetchedItem { item_key: "rss:1", source: "arXiv", text: "Fast KV Cache Quantization for Reasoning Agents" },
+        FetchedItem { item_key: "rss:2", source: "arXiv", text: "Topology of Finite Graphs in Category Theory" },
+    ]
+    let kept = filter_arxiv_items(move raw_arxiv, ["reasoning", "quantization"], 5)
+    assert kept.len() == 1
+    assert kept[0].item_key == "rss:1"
+    assert parse_x_timestamp_iso("Sun, 27 Dec 2026 12:00:00 GMT") == "2026-12-27T12:00:00Z"
 }

@@ -3,10 +3,11 @@ name: ada
 description: >-
   Run, manage, or extend Ada — a local personal AI assistant CLI (`~/.local/bin/ada`,
   written in Blood at `~/Projects/ada`). Activate on demand when the user asks to check or
-  summarize X.com ("what's new on X", "AI news from X", "run my X digest"), clean up or triage
-  email ("clean up my personal inbox", "triage my inbox", "check what Ada archived", "undo an
-  archived email", "allow/block a sender"), inspect or run timed automations, check Ada timers
-  or logs, or add new modules/jobs to Ada.
+  summarize X.com ("what's new on X", "AI news from X", "run my X digest"), check AI research
+  and developments outside X ("what's new in AI", "AI research brief", "latest arXiv/HuggingFace
+  papers"), clean up or triage email ("clean up my personal inbox", "triage my inbox", "check
+  what Ada archived", "undo an archived email", "allow/block a sender"), inspect or run timed
+  automations, check Ada timers or logs, or add new modules/jobs to Ada.
 ---
 
 # Ada — Personal Assistant Runbook
@@ -50,6 +51,20 @@ Ada (`~/.local/bin/ada`) is a native Blood binary (`~/Projects/ada`) backed by S
   ada auto run x-ai-digest --skip-fetch --dry-run --print
   ```
 - **If X session expired** (`SessionExpired`): do NOT try to bypass login/CAPTCHA walls. Tell the user to refresh cookies over SSH (`ada auto set-cookies x`) or sign in at the desktop (`ada auto login x`).
+
+### 1b. "What's new in AI / research?" (Outside X.com: HF Papers, Trending Models, Lab/Practitioner Blogs, HN, Filtered arXiv)
+- **Fresh on-demand research brief (no email sent, doesn't consume scheduled digest state):**
+  ```bash
+  ada auto run ai-research-digest --dry-run --print -v
+  ```
+- **Or check the most recent archived morning brief:**
+  ```bash
+  ls -t ~/.local/share/ada/digests/ai-research-digest/*.md | head -n 5
+  ```
+- **Send a real morning brief now** (marks fetched papers/posts digested in `ada.db`):
+  ```bash
+  ada auto run ai-research-digest -v
+  ```
 
 ### 2. "Clean up / triage my personal inbox"
 - **Routine triage (scans new mail → Tier 1 deterministic rules → Tier 2 `agy -p` for unknown → silent archive to All Mail):**
@@ -100,7 +115,7 @@ ada mail sync
 ## Developing & Extending Ada
 
 When adding a new automation job or Ada subsystem:
-1. **New timed automation**: add `~/.config/ada/automations/jobs/<id>.toml` (fetch types: `x_browser`, `rss`, `command`, `none`; deliver types: `email`, `notify`, `file`, `command`) and run `ada auto sync`.
+1. **New timed automation**: add `~/.config/ada/automations/jobs/<id>.toml` (fetch types: `x_browser`, `ai_research`, `rss`, `command`, `none`; deliver types: `email`, `notify`, `file`, `command`) and run `ada auto sync`.
 2. **New Blood code** in `~/Projects/ada/`:
    - Follow the Blood v0.0.25 skill at `~/.blood/toolchains/v0.0.25/share/skill/SKILL.md`.
    - Rebuild & install:

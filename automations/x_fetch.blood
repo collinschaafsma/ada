@@ -169,15 +169,24 @@ pub fn parse_x_timestamp_iso(raw: str) -> str {
     }
 
     // X GraphQL format: "Sun Dec 27 18:00:00 +0000 2026"
+    // RSS RFC-2822 format: "Sun, 27 Dec 2026 12:00:00 GMT" (or "+0000")
     let parts = trimmed.split(" ")
     if parts.len() >= 6 {
-        let mon = month_num(parts[1])
-        let day = parts[2]
-        let hms = parts[3]
-        let year = parts[5]
-        if !mon.is_empty() && hms.len() == 8 {
+        let mon_x = month_num(parts[1])
+        if !mon_x.is_empty() && parts[3].len() == 8 {
+            let day = parts[2]
+            let hms = parts[3]
+            let year = parts[5]
             let day2 = if day.len() == 1 { "0$day" } else { day.clone() }
-            return "$year-$mon-${day2}T${hms}Z"
+            return "$year-$mon_x-${day2}T${hms}Z"
+        }
+        let mon_rss = month_num(parts[2])
+        if !mon_rss.is_empty() && parts[3].len() == 4 && parts[4].len() == 8 {
+            let day = parts[1]
+            let year = parts[3]
+            let hms = parts[4]
+            let day2 = if day.len() == 1 { "0$day" } else { day.clone() }
+            return "$year-$mon_rss-${day2}T${hms}Z"
         }
     }
     ""
