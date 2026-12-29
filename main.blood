@@ -24,12 +24,11 @@ Commands:
   workout [act mins notes]  Log cycling, dirtbike, or gym workouts
   learn [add|list|next]     Manage active learning queue & 5-min deep dives
   review [--days 7]         Weekly Agency Mirror evidence (goals + git + workouts)
-  dash [--once]             Native Blood TUI personal command center
   --version                 Show Ada version
 """)
 }
 
-priv fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Tty } fails { ada.auto.AdaError } {
+priv fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { ada.auto.AdaError } {
     let config_dir_opt: Option<str> = .None
     let data_dir_opt: Option<str> = .None
     let pos: Vec<str> = []
@@ -106,7 +105,6 @@ priv fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.s
         "workout" | "workouts" => ada.life.dispatch_workout_cli(cfg, rest)?
         "learn" => ada.life.dispatch_learn_cli(cfg, rest)?
         "review" => ada.life.dispatch_review_cli(cfg, rest)?
-        "dash" | "dashboard" => ada.dash.dispatch_dash_cli(cfg, rest)?
         _ => {
             std.sys.Stdio.eprintln("Unknown command: ada $cmd")
             print_usage()
@@ -115,7 +113,7 @@ priv fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.s
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Tty } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     let args = std.os.args()
     run_cli(args) catch {
         err => {

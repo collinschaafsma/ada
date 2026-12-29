@@ -10,8 +10,8 @@ description: >-
   "remind me to ...", "log a ride/workout", "new goal for this week", "show my goals",
   "weekly review"), review personal finances/recurring bills/spending via Monarch Money
   ("check my finances", "recurring bills", "where did I overspend", "finance brief"), add
-  or study items in the learning queue ("add to learning queue", "deep dive"), open the Ada
-  dashboard (`ada dash`), or add new modules/jobs to Ada.
+  or study items in the learning queue ("add to learning queue", "deep dive"), or add new
+  modules/jobs to Ada.
 ---
 
 # Ada — Personal Assistant Runbook
@@ -150,10 +150,6 @@ ada auto run learning-deep-dive --dry-run --print -v
 # Weekly Agency Mirror (goals + git commits across ~/Work & ~/Projects + workouts + errands)
 ada review --days 7
 ada auto run weekly-agency-review --dry-run --print -v
-
-# Native Blood TUI Command Center
-ada dash          # interactive full-screen TUI (1-5 tabs, j/k, d=done, r=refresh, q=quit)
-ada dash --once   # single-frame snapshot
 ```
 
 ### 4. Personal Finance (Monarch Money Read-Only MCP)

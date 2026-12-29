@@ -5,7 +5,8 @@ Ada is a native, local-first personal assistant written in **[Blood](https://blo
 - Drives local Chromium directly over raw TCP + RFC 6455 WebSocket **Chrome DevTools Protocol (CDP)** to collect X.com timelines/lists into daily AI briefings
 - Pulls **AI Research & Engineering** developments outside X via a native multi-source fetcher (Hugging Face Daily Papers & Trending Models APIs, OpenAI/DeepMind/Google Research/Hugging Face/Anthropic blogs, Simon Willison/Raschka/Interconnects/Latent Space/Import AI/Lil'Log, HN AI stories >100 pts, and keyword-filtered arXiv)
 - Connects to **Gmail / IMAP** (App Password) and **Google Workspace OAuth2** (`gmail_api` + **Google Calendar**) to scan, analyze, and silently archive inbox noise every 3 hours, surface open loops & recurring subscriptions, and send weekday morning meeting prep briefs (`ada cal today` / `ada cal prep`)
-- Tracks **personal agency** locally in SQLite: voice/CLI captures (`ada cap`), goals (`ada goals`), workouts (`ada workout`), active learning queue & 3x/week deep dives (`ada learn`), Sunday Weekly Agency Mirror (`ada review`), and a native Blood TUI dashboard (`ada dash`)
+- Connects to **Monarch Money** via its official read-only MCP server (`scope=mcp:read` OAuth2 PKCE + local `Get*`/`List*` allowlist) for weekly personal finance & recurring-bills briefs (`ada finance`)
+- Tracks **personal agency** locally in SQLite: voice/CLI captures (`ada cap`), goals (`ada goals`), workouts (`ada workout`), active learning queue & 3x/week deep dives (`ada learn`), and Sunday Weekly Agency Mirror (`ada review`)
 - Persists state, deduplication, sender rules, and audit logs in pure-Blood SQLite (`bsqlite`)
 - Orchestrates headless `agy -p` (plus `claude` / `codex`) and manages `systemd --user` timers
 
@@ -42,13 +43,16 @@ Ada is a native, local-first personal assistant written in **[Blood](https://blo
 │   ├── radar.blood            # Open-loop life-admin radar & recurring subscriptions audit
 │   ├── cli.blood              # `ada mail ...` subcommands & 3-hour systemd timers
 │   └── tests.blood            # Mail unit & integration tests
+├── finance/                   # Read-only Monarch Money MCP subsystem (`ada finance ...`)
+│   ├── monarch_auth.blood     # OAuth2 PKCE dynamic registration (`scope=mcp:read`) + auto-refresh
+│   ├── monarch_mcp.blood      # Streamable HTTP MCP client + strict read-only tool allowlist
+│   ├── cli.blood              # `ada finance <auth|status|tools|call|snapshot>`
+│   └── tests.blood
 ├── life/                      # Personal agency subsystem (`cap`, `goals`, `workout`, `learn`, `review`)
 │   ├── models.blood
 │   ├── db.blood               # SQLite tables (`captures`, `goals`, `workouts`, `learning_queue`)
 │   ├── cli.blood              # Voice/CLI capture, goals, workouts, learning & weekly git mirror
 │   └── tests.blood
-├── dash/
-│   └── tui.blood              # Native Blood raw-mode ANSI TUI dashboard (`ada dash`)
 └── skills/ada/SKILL.md        # Agent skill for running/extending Ada on demand
 ```
 
