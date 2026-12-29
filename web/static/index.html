@@ -18,14 +18,14 @@
        data-bw-island="ada"
        data-bw-mode="mount"
        data-bw-src="/assets/ada-app.wasm"
-       data-bw-trigger="load"
+       data-bw-on="load"
        data-bw-state="/">
     <div class="boot-splash">
       <div class="boot-dot"></div>
       <p>Loading Ada…</p>
     </div>
   </div>
-  <script src="/assets/blood-dom.min.js" defer></script>
+  <script type="module" src="/assets/blood-dom.min.js"></script>
   <script>
     if ("serviceWorker" in navigator) {
       window.addEventListener("load", () => navigator.serviceWorker.register("/sw.js").catch(() => {}));
