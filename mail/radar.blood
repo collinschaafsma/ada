@@ -13,7 +13,7 @@ pub fn build_radar_context(
     cfg: ada.auto.AppConfig,
     acc: MailAccountConfig,
     _days: u64,
-) -> str needs { std.sys.Fs } fails { ada.auto.AdaError } {
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { ada.auto.AdaError } {
     let db = open_mail_db(cfg.db_path())?
     defer bsqlite.Database.close(move db)
 
@@ -46,7 +46,7 @@ pub fn build_radar_context(
 pub fn scan_billing_senders(
     cfg: ada.auto.AppConfig,
     acc: MailAccountConfig,
-) -> Vec<BillingSender> needs { std.sys.Fs } fails { ada.auto.AdaError } {
+) -> Vec<BillingSender> needs { std.sys.Fs, std.sys.Clock } fails { ada.auto.AdaError } {
     let db = open_mail_db(cfg.db_path())?
     defer bsqlite.Database.close(move db)
 

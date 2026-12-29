@@ -70,7 +70,7 @@ pub fn dispatch_auto_cli(
     }
 }
 
-priv fn cmd_list(cfg: AppConfig) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { AdaError } {
+priv fn cmd_list(cfg: AppConfig) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { AdaError } {
     let jobs = load_all_jobs(cfg)?
     if jobs.is_empty() {
         println_out("No jobs found in ${cfg.jobs_dir()}. Run `ada init` to create a starter job.")
@@ -289,7 +289,7 @@ priv fn cmd_toggle(cfg: AppConfig, args: Vec<str>, enabled: bool) -> u8 needs { 
     0
 }
 
-priv fn cmd_status(cfg: AppConfig, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { AdaError } {
+priv fn cmd_status(cfg: AppConfig, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { AdaError } {
     let jobs: Vec<JobConfig> = if !args.is_empty() && !args[0].starts_with("-") {
         [load_job(cfg, args[0])?]
     } else {
@@ -326,7 +326,7 @@ priv fn cmd_status(cfg: AppConfig, args: Vec<str>) -> u8 needs { std.sys.Env, st
     0
 }
 
-priv fn cmd_logs(cfg: AppConfig, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { AdaError } {
+priv fn cmd_logs(cfg: AppConfig, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { AdaError } {
     let job_id_opt: Option<str> = .None
     let limit: u64 = 10
     let i: u64 = 0

@@ -6,24 +6,35 @@ pub fn utc_now_iso() -> str needs { std.sys.Clock } {
     std.time.format_datetime_utc(dt)
 }
 
-pub fn open_db(db_path: str) -> bsqlite.Database needs { std.sys.Fs } fails { AdaError } {
+pub fn open_db(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { AdaError } {
     let parent = std.path.parent(db_path) catch { std.NotFound => "" }
     if !parent.is_empty() {
         std.sys.Fs.make_dir_all(parent) catch {
             std.sys.IoError { .. } => fail .Io { message: "failed creating db dir $parent" }
         }
     }
-    let db = bsqlite.Database.open_rw(db_path) catch {
-        _ => fail .Db { message: "failed to open SQLite database at $db_path" }
-    }
-    db.set_busy_timeout(std.time.millis(5000))
-    init_schema(mut db) catch {
-        e => {
-            bsqlite.Database.close(move db)
-            fail e
+    let attempt: u64 = 0
+    loop {
+        match (try bsqlite.Database.open_rw(db_path)) {
+            .Ok(db) => {
+                db.set_busy_timeout(std.time.millis(15_000))
+                init_schema(mut db) catch {
+                    e => {
+                        bsqlite.Database.close(move db)
+                        fail e
+                    }
+                }
+                return db
+            }
+            .Err(_) => {
+                attempt += 1
+                if attempt >= 30 {
+                    fail .Db { message: "failed to open SQLite database at $db_path (busy after retries)" }
+                }
+                std.time.sleep(std.time.millis(500))
+            }
         }
     }
-    db
 }
 
 priv fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { AdaError } {

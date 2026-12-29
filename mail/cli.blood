@@ -70,7 +70,7 @@ pub fn dispatch_mail_cli(
     }
 }
 
-priv fn cmd_mail_init(cfg: ada.auto.AppConfig, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { ada.auto.AdaError } {
+priv fn cmd_mail_init(cfg: ada.auto.AppConfig, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ada.auto.AdaError } {
     let force = args.contains("--force")
     if init_mail_config(cfg, force)? is .Some(p) {
         println_out("Created mail config: $p")
@@ -402,7 +402,7 @@ priv fn cmd_mail_rules(cfg: ada.auto.AppConfig, args: Vec<str>) -> u8 needs { st
     fail .Config { message: "unknown rules verb '$verb' (use allow, block, receipt, label, or remove)" }
 }
 
-priv fn cmd_mail_log(cfg: ada.auto.AppConfig, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { ada.auto.AdaError } {
+priv fn cmd_mail_log(cfg: ada.auto.AppConfig, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ada.auto.AdaError } {
     let account_id: str = "personal"
     let limit: u64 = 25
     let i: u64 = 0
@@ -482,7 +482,7 @@ priv fn cmd_mail_undo(cfg: ada.auto.AppConfig, args: Vec<str>) -> u8 needs { std
     0
 }
 
-priv fn cmd_mail_radar(cfg: ada.auto.AppConfig, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { ada.auto.AdaError } {
+priv fn cmd_mail_radar(cfg: ada.auto.AppConfig, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ada.auto.AdaError } {
     let account_id: str = "personal"
     let days: u64 = 14
     let dump_ctx: bool = false

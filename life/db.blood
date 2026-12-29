@@ -1,6 +1,6 @@
 namespace ada.life
 
-pub fn open_life_db(db_path: str) -> bsqlite.Database needs { std.sys.Fs } fails { ada.auto.AdaError } {
+pub fn open_life_db(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { ada.auto.AdaError } {
     let db = ada.auto.open_db(db_path)?
     init_life_schema(mut db) catch {
         e => {

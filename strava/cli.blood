@@ -322,7 +322,7 @@ priv fn cmd_strava_stats(
     0
 }
 
-priv fn cmd_strava_gear(cfg: ada.auto.AppConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { ada.auto.AdaError } {
+priv fn cmd_strava_gear(cfg: ada.auto.AppConfig) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ada.auto.AdaError } {
     let db = open_strava_db(cfg.db_path())?
     defer bsqlite.Database.close(move db)
     let gear = strava_db_list_gear(mut db)?
