@@ -1,0 +1,277 @@
+namespace ada.finance
+
+const MONARCH_MCP_URL: str = "https://api.monarch.com/mcp"
+const MONARCH_REGISTER_URL: str = "https://api.monarch.com/oauth/register"
+const MONARCH_AUTHORIZE_URL: str = "https://api.monarch.com/oauth/authorize/"
+const MONARCH_TOKEN_URL: str = "https://api.monarch.com/oauth/token/"
+const MONARCH_REDIRECT_URI: str = "http://localhost:8765/callback"
+const MONARCH_READONLY_SCOPE: str = "mcp:read"
+
+@derive(std.Json)
+pub struct MonarchTokenStore {
+    pub client_id: str = ""
+    pub access_token: str = ""
+    pub refresh_token: str = ""
+    pub expires_at: i64 = 0
+    pub scope: str = ""
+}
+
+@derive(std.Json)
+pub struct MonarchPendingAuth {
+    pub client_id: str = ""
+    pub code_verifier: str = ""
+    pub state: str = ""
+    pub redirect_uri: str = ""
+    pub created_at: i64 = 0
+}
+
+pub fn monarch_token_path(cfg: ada.auto.AppConfig) -> str {
+    std.path.join(std.path.join(cfg.data_dir, "tokens"), "monarch.json")
+}
+
+pub fn monarch_pending_path(cfg: ada.auto.AppConfig) -> str {
+    std.path.join(std.path.join(cfg.data_dir, "tokens"), "monarch_pending.json")
+}
+
+/// Compute RFC 7636 PKCE S256 code_challenge = BASE64URL-NOPAD(SHA256(code_verifier)).
+pub fn pkce_s256_challenge(code_verifier: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(code_verifier).view_of())
+    let buf = std.bytes.Bytes.with_capacity(32)
+    for b in digest {
+        buf.push_byte(b)
+    }
+    std.enc.base64_str(buf.view_of(), .UrlNoPad)
+}
+
+pub fn generate_random_url_token(num_bytes: u64) -> str needs { std.sys.Random } fails { ada.auto.AdaError } {
+    let raw = std.sys.Random.bytes(num_bytes) catch {
+        _ => fail .Runtime { message: "failed generating cryptographic random bytes" }
+    }
+    std.enc.base64_str(raw.view_of(), .UrlNoPad)
+}
+
+/// Build the Monarch OAuth2 PKCE authorization URL strictly scoped to `mcp:read`.
+pub fn build_monarch_auth_url(
+    client_id: str,
+    redirect_uri: str,
+    code_challenge: str,
+    state: str,
+) -> str {
+    let cid = ada.mail.url_encode(client_id)
+    let ruri = ada.mail.url_encode(redirect_uri)
+    let sc = ada.mail.url_encode(MONARCH_READONLY_SCOPE)
+    let ch = ada.mail.url_encode(code_challenge)
+    let st = ada.mail.url_encode(state)
+    "$MONARCH_AUTHORIZE_URL?response_type=code&client_id=$cid&redirect_uri=$ruri&scope=$sc&state=$st&code_challenge=$ch&code_challenge_method=S256"
+}
+
+priv fn write_secure_json_file(
+    path: str,
+    content: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ada.auto.AdaError } {
+    let parent = std.path.parent(path) catch { std.NotFound => "" }
+    if !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent) catch {
+            _ => fail .Io { message: "failed creating directory $parent" }
+        }
+    }
+    std.sys.write_text(path, "$content\n") catch {
+        _ => fail .Io { message: "failed writing $path" }
+    }
+    if ada.auto.find_in_path("chmod") is .Some(chmod_bin) {
+        let ch = std.sys.command(chmod_bin)
+        std.sys.arg(mut ch, "600")
+        std.sys.arg(mut ch, path)
+        let _ = try std.sys.Process.run_status(ch)
+    }
+}
+
+priv fn curl_post_stdin(
+    url: str,
+    content_type: str,
+    body: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ada.auto.AdaError } {
+    let curl = ada.auto.find_in_path("curl") ?? ""
+    if curl.is_empty() {
+        fail .Runtime { message: "curl not found in PATH for Monarch OAuth" }
+    }
+    let cmd = std.sys.command(curl)
+    std.sys.arg(mut cmd, "-sS")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "25")
+    std.sys.arg(mut cmd, "-X")
+    std.sys.arg(mut cmd, "POST")
+    std.sys.arg(mut cmd, "-H")
+    std.sys.arg(mut cmd, "Content-Type: $content_type")
+    std.sys.arg(mut cmd, "--data-binary")
+    std.sys.arg(mut cmd, "@-")
+    std.sys.arg(mut cmd, url)
+
+    let child = std.sys.spawn_stdin(cmd) catch {
+        _ => fail .Runtime { message: "failed spawning curl for $url" }
+    }
+    let wrote = try {
+        child.write_all(std.bytes.of_str(body).view_of())?
+        true
+    } catch {
+        _ => false
+    }
+    if !wrote {
+        child.abort()
+        fail .Runtime { message: "failed piping request body to curl for $url" }
+    }
+    child.close_stdin()
+    let out = child.close() catch {
+        _ => fail .Runtime { message: "failed reading curl response from $url" }
+    }
+    let ok = match out.status { .Code { code } => code == 0, _ => false }
+    if !ok {
+        fail .Runtime { message: "HTTP POST to $url failed: ${ada.auto.clip_utf8(out.stderr.trim(), 300)}" }
+    }
+    out.stdout
+}
+
+/// Register a public OAuth2 PKCE client with Monarch (matches standard MCP DCR clients).
+pub fn monarch_register_client() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ada.auto.AdaError } {
+    let payload = "{\"client_name\":\"Ada\",\"redirect_uris\":[\"$MONARCH_REDIRECT_URI\"],\"grant_types\":[\"authorization_code\",\"refresh_token\"],\"response_types\":[\"code\"],\"token_endpoint_auth_method\":\"none\"}"
+    let resp = curl_post_stdin(MONARCH_REGISTER_URL, "application/json", payload)?
+    let doc = std.json.Doc.parse(resp) catch {
+        _ => fail .Runtime { message: "invalid JSON from Monarch OAuth registration: ${ada.auto.clip_utf8(resp, 300)}" }
+    }
+    let root = doc.root()
+    if root.get("client_id") is .Some(v) {
+        let cid = v.as_str() ?? ""
+        if !cid.is_empty() { return cid }
+    }
+    fail .Runtime { message: "Monarch OAuth registration did not return client_id: ${ada.auto.clip_utf8(resp, 300)}" }
+}
+
+/// Start SSH-friendly OAuth2 PKCE login: register client, save verifier, return authorization URL.
+pub fn monarch_start_auth(
+    cfg: ada.auto.AppConfig,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { ada.auto.AdaError } {
+    // Reuse previously registered client_id if one already exists in monarch.json.
+    let existing_cid: str = ""
+    let tok_path = monarch_token_path(cfg)
+    if std.sys.Fs.exists(tok_path) ?? false {
+        let raw = std.sys.Fs.read_text(tok_path) ?? ""
+        let st = std.json.decode<MonarchTokenStore>(raw) catch { _ => MonarchTokenStore {} }
+        existing_cid = st.client_id
+    }
+    let client_id = if !existing_cid.is_empty() { existing_cid } else { monarch_register_client()? }
+    let verifier = generate_random_url_token(32)?
+    let state = generate_random_url_token(16)?
+    let challenge = pkce_s256_challenge(verifier)
+    let now_sec: i64 = std.time.wall_ns() / 1_000_000_000
+
+    let pending = MonarchPendingAuth {
+        client_id: client_id.clone()
+        code_verifier: verifier.clone()
+        state: state.clone()
+        redirect_uri: MONARCH_REDIRECT_URI
+        created_at: now_sec
+    }
+    write_secure_json_file(monarch_pending_path(cfg), std.json.encode(pending))?
+    build_monarch_auth_url(client_id, MONARCH_REDIRECT_URI, challenge, state)
+}
+
+/// Complete Monarch OAuth2 PKCE flow using either the full callback URL or raw `code`.
+pub fn monarch_complete_auth(
+    cfg: ada.auto.AppConfig,
+    code_or_url: str,
+) -> MonarchTokenStore needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ada.auto.AdaError } {
+    let pend_path = monarch_pending_path(cfg)
+    if !(std.sys.Fs.exists(pend_path) ?? false) {
+        fail .Config { message: "no pending Monarch OAuth session found. Run `ada finance auth --start` first." }
+    }
+    let raw_pend = std.sys.Fs.read_text(pend_path) catch {
+        _ => fail .Io { message: "failed reading $pend_path" }
+    }
+    let pend = std.json.decode<MonarchPendingAuth>(raw_pend) catch {
+        _ => fail .Config { message: "corrupted pending auth state in $pend_path; re-run `ada finance auth --start`" }
+    }
+    let code = ada.mail.extract_oauth_code(code_or_url)
+    if code.is_empty() {
+        fail .Config { message: "could not extract authorization code from input" }
+    }
+
+    let form = "grant_type=authorization_code&client_id=${ada.mail.url_encode(pend.client_id)}&code=${ada.mail.url_encode(code)}&redirect_uri=${ada.mail.url_encode(pend.redirect_uri)}&code_verifier=${ada.mail.url_encode(pend.code_verifier)}"
+    let resp = curl_post_stdin(MONARCH_TOKEN_URL, "application/x-www-form-urlencoded", form)?
+    let doc = std.json.Doc.parse(resp) catch {
+        _ => fail .Runtime { message: "invalid JSON from Monarch token endpoint: ${ada.auto.clip_utf8(resp, 300)}" }
+    }
+    let root = doc.root()
+    if root.get("error") is .Some(en) {
+        let es = en.as_str() ?? "oauth_error"
+        let desc = match root.get("error_description") { .Some(d) => d.as_str() ?? "", .None => "" }
+        fail .Runtime { message: "Monarch OAuth rejected code ($es): $desc" }
+    }
+    let access_tok = match root.get("access_token") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let refresh_tok = match root.get("refresh_token") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let expires_in = match root.get("expires_in") { .Some(v) => v.as_i64() ?? 3600, .None => 3600 }
+    let scope = match root.get("scope") { .Some(v) => v.as_str() ?? MONARCH_READONLY_SCOPE, .None => MONARCH_READONLY_SCOPE }
+    if access_tok.is_empty() {
+        fail .Runtime { message: "Monarch OAuth response contained no access_token" }
+    }
+
+    let now_sec: i64 = std.time.wall_ns() / 1_000_000_000
+    let store = MonarchTokenStore {
+        client_id: pend.client_id.clone()
+        access_token: move access_tok
+        refresh_token: move refresh_tok
+        expires_at: now_sec + expires_in
+        scope: move scope
+    }
+    write_secure_json_file(monarch_token_path(cfg), std.json.encode(store))?
+    let _ = try std.sys.Fs.remove(pend_path)
+    store
+}
+
+/// Load a valid Monarch OAuth2 access token, refreshing automatically when expired.
+pub fn monarch_get_access_token(
+    cfg: ada.auto.AppConfig,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ada.auto.AdaError } {
+    let tok_path = monarch_token_path(cfg)
+    if !(std.sys.Fs.exists(tok_path) ?? false) {
+        fail .Config { message: "Monarch is not connected yet. Run `ada finance auth` first." }
+    }
+    let raw = std.sys.Fs.read_text(tok_path) catch {
+        _ => fail .Io { message: "failed reading $tok_path" }
+    }
+    let store = std.json.decode<MonarchTokenStore>(raw) catch {
+        _ => fail .Config { message: "corrupted Monarch token file $tok_path; re-run `ada finance auth`" }
+    }
+    let now_sec: i64 = std.time.wall_ns() / 1_000_000_000
+    if !store.access_token.is_empty() && store.expires_at > now_sec + 120 {
+        return store.access_token
+    }
+    if store.refresh_token.is_empty() || store.client_id.is_empty() {
+        fail .Config { message: "Monarch access token expired and no refresh_token is stored; re-run `ada finance auth`." }
+    }
+
+    let form = "grant_type=refresh_token&client_id=${ada.mail.url_encode(store.client_id)}&refresh_token=${ada.mail.url_encode(store.refresh_token)}"
+    let resp = curl_post_stdin(MONARCH_TOKEN_URL, "application/x-www-form-urlencoded", form)?
+    let doc = std.json.Doc.parse(resp) catch {
+        _ => fail .Runtime { message: "invalid JSON from Monarch token refresh" }
+    }
+    let root = doc.root()
+    if root.get("error") is .Some(en) {
+        let es = en.as_str() ?? "refresh_error"
+        fail .Runtime { message: "Monarch token refresh failed ($es); re-run `ada finance auth`" }
+    }
+    let new_tok = match root.get("access_token") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let new_ref = match root.get("refresh_token") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let expires_in = match root.get("expires_in") { .Some(v) => v.as_i64() ?? 3600, .None => 3600 }
+    if new_tok.is_empty() {
+        fail .Runtime { message: "Monarch token refresh returned empty access_token" }
+    }
+    let updated = MonarchTokenStore {
+        client_id: store.client_id.clone()
+        access_token: new_tok.clone()
+        refresh_token: if !new_ref.is_empty() { new_ref } else { store.refresh_token.clone() }
+        expires_at: now_sec + expires_in
+        scope: store.scope.clone()
+    }
+    write_secure_json_file(tok_path, std.json.encode(updated))?
+    new_tok
+}

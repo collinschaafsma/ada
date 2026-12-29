@@ -1,0 +1,340 @@
+namespace ada.finance
+
+pub struct McpToolInfo {
+    pub name: str
+    pub description: str = ""
+    pub input_schema_json: str = ""
+}
+
+priv fn lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for b in std.bytes.of_str(s) {
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn escape_curl_cfg(s: str) -> str {
+    s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "").replace("\r", "")
+}
+
+/// Strict allowlist local guard: only permit read-only `Get*` / `List*` / `Search*` / `Fetch*` MCP tools.
+pub fn is_read_only_mcp_tool(tool_name: str) -> bool {
+    let n = lower_ascii(tool_name.trim())
+    if n.is_empty() { return false }
+    n.starts_with("get")
+        || n.starts_with("list")
+        || n.starts_with("search")
+        || n.starts_with("fetch")
+}
+
+/// Extract JSON-RPC payload from either plain JSON or Streamable HTTP `text/event-stream` (`data: ...`).
+pub fn extract_mcp_json_payload(raw_body: str) -> str {
+    let trimmed = raw_body.trim()
+    if trimmed.starts_with("{") {
+        return trimmed
+    }
+    let norm = raw_body.replace("\r\n", "\n")
+    let last_json: str = ""
+    for line in norm.split("\n") {
+        let l = line.trim()
+        if l.starts_with("data:") {
+            let v: view str = l[5..]
+            let candidate = v.to_owned().trim()
+            if candidate.starts_with("{") {
+                last_json = candidate
+            }
+        }
+    }
+    if !last_json.is_empty() { return last_json }
+    trimmed
+}
+
+/// Extract `Mcp-Session-Id` header value (case-insensitive) from dumped HTTP response headers.
+pub fn extract_mcp_session_id(raw_headers: str) -> str {
+    let norm = raw_headers.replace("\r\n", "\n")
+    for line in norm.split("\n") {
+        let l = line.trim()
+        let low = lower_ascii(l)
+        if low.starts_with("mcp-session-id:") {
+            let v: view str = l[15..]
+            return v.to_owned().trim()
+        }
+    }
+    ""
+}
+
+priv fn mcp_post(
+    cfg: ada.auto.AppConfig,
+    token: str,
+    session_id: str,
+    json_rpc_body: str,
+) -> (str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ada.auto.AdaError } {
+    let curl = ada.auto.find_in_path("curl") ?? ""
+    if curl.is_empty() {
+        fail .Runtime { message: "curl not found in PATH for Monarch MCP" }
+    }
+    std.sys.Fs.make_dir_all(cfg.locks_dir()) catch {
+        _ => fail .Io { message: "failed creating temp dir ${cfg.locks_dir()}" }
+    }
+    let now_ns = std.time.wall_ns()
+    let pid = std.sys.Process.pid()
+    let cfg_path = std.path.join(cfg.locks_dir(), ".mcp-auth-$pid-$now_ns.cfg")
+    let hdr_path = std.path.join(cfg.locks_dir(), ".mcp-resp-$pid-$now_ns.hdr")
+    let cfg_txt = if !session_id.is_empty() {
+        "header = \"Authorization: Bearer ${escape_curl_cfg(token)}\"\nheader = \"Mcp-Session-Id: ${escape_curl_cfg(session_id)}\"\n"
+    } else {
+        "header = \"Authorization: Bearer ${escape_curl_cfg(token)}\"\n"
+    }
+    std.sys.write_text(cfg_path, cfg_txt) catch {
+        _ => fail .Io { message: "failed writing temp MCP auth config" }
+    }
+    defer {
+        let _ = try std.sys.Fs.remove(cfg_path)
+        let _ = try std.sys.Fs.remove(hdr_path)
+    }
+    if ada.auto.find_in_path("chmod") is .Some(chmod_bin) {
+        let ch = std.sys.command(chmod_bin)
+        std.sys.arg(mut ch, "600")
+        std.sys.arg(mut ch, cfg_path)
+        let _ = try std.sys.Process.run_status(ch)
+    }
+
+    let cmd = std.sys.command(curl)
+    std.sys.arg(mut cmd, "-sS")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "45")
+    std.sys.arg(mut cmd, "-X")
+    std.sys.arg(mut cmd, "POST")
+    std.sys.arg(mut cmd, "-D")
+    std.sys.arg(mut cmd, hdr_path)
+    std.sys.arg(mut cmd, "--config")
+    std.sys.arg(mut cmd, cfg_path)
+    std.sys.arg(mut cmd, "-H")
+    std.sys.arg(mut cmd, "Content-Type: application/json")
+    std.sys.arg(mut cmd, "-H")
+    std.sys.arg(mut cmd, "Accept: application/json, text/event-stream")
+    std.sys.arg(mut cmd, "--data-binary")
+    std.sys.arg(mut cmd, "@-")
+    std.sys.arg(mut cmd, MONARCH_MCP_URL)
+
+    let child = std.sys.spawn_stdin(cmd) catch {
+        _ => fail .Runtime { message: "failed spawning curl for Monarch MCP" }
+    }
+    let wrote = try {
+        child.write_all(std.bytes.of_str(json_rpc_body).view_of())?
+        true
+    } catch {
+        _ => false
+    }
+    if !wrote {
+        child.abort()
+        fail .Runtime { message: "failed piping JSON-RPC body to curl" }
+    }
+    child.close_stdin()
+    let out = child.close() catch {
+        _ => fail .Runtime { message: "failed waiting for Monarch MCP response" }
+    }
+    let ok = match out.status { .Code { code } => code == 0, _ => false }
+    if !ok {
+        fail .Runtime { message: "Monarch MCP POST failed: ${ada.auto.clip_utf8(out.stderr.trim(), 300)}" }
+    }
+    let resp_hdrs = std.sys.Fs.read_text(hdr_path) ?? ""
+    let new_sid = extract_mcp_session_id(resp_hdrs)
+    let final_sid = if !new_sid.is_empty() { new_sid } else { session_id.clone() }
+    (out.stdout, final_sid)
+}
+
+/// Perform MCP Streamable HTTP `initialize` + `notifications/initialized` handshake and return session ID.
+pub fn monarch_mcp_init_session(
+    cfg: ada.auto.AppConfig,
+    token: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ada.auto.AdaError } {
+    let init_req = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"ada","version":"0.1.0"}}}"#
+    let (raw_resp, sid) = mcp_post(cfg, token, "", init_req)?
+    let json_txt = extract_mcp_json_payload(raw_resp)
+    let doc = std.json.Doc.parse(json_txt) catch {
+        _ => fail .Runtime { message: "invalid MCP initialize response: ${ada.auto.clip_utf8(raw_resp, 300)}" }
+    }
+    if doc.root().get("error") is .Some(err_v) {
+        let msg = match err_v.get("message") { .Some(m) => m.as_str() ?? "init error", .None => "init error" }
+        fail .Runtime { message: "Monarch MCP initialize failed: $msg" }
+    }
+    let notif = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+    let _ = try mcp_post(cfg, token, sid, notif)
+    sid
+}
+
+/// List all tools exposed by the Monarch MCP server.
+pub fn monarch_list_tools(
+    cfg: ada.auto.AppConfig,
+) -> Vec<McpToolInfo> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ada.auto.AdaError } {
+    let token = monarch_get_access_token(cfg)?
+    let sid = monarch_mcp_init_session(cfg, token)?
+    monarch_list_tools_with_session(cfg, token, sid)?
+}
+
+pub fn monarch_list_tools_with_session(
+    cfg: ada.auto.AppConfig,
+    token: str,
+    sid: str,
+) -> Vec<McpToolInfo> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ada.auto.AdaError } {
+    let req = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#
+    let (raw_resp, _sid2) = mcp_post(cfg, token, sid, req)?
+    let json_txt = extract_mcp_json_payload(raw_resp)
+    let doc = std.json.Doc.parse(json_txt) catch {
+        _ => fail .Runtime { message: "invalid MCP tools/list response: ${ada.auto.clip_utf8(raw_resp, 300)}" }
+    }
+    let root = doc.root()
+    if root.get("error") is .Some(err_v) {
+        let msg = match err_v.get("message") { .Some(m) => m.as_str() ?? "tools/list error", .None => "tools/list error" }
+        fail .Runtime { message: "Monarch MCP tools/list failed: $msg" }
+    }
+    let out: Vec<McpToolInfo> = []
+    if root.get("result") is .Some(res) {
+        if res.get("tools") is .Some(arr) {
+            let it = arr.elems()
+            while it.next(arr) is .Some(t) {
+                let name = match t.get("name") { .Some(v) => v.as_str() ?? "", .None => "" }
+                if name.is_empty() { continue }
+                let desc = match t.get("description") { .Some(v) => v.as_str() ?? "", .None => "" }
+                let schema = match t.get("inputSchema") { .Some(v) => std.json.encode(v.to_value()), .None => "{}" }
+                out.push(McpToolInfo {
+                    name: move name
+                    description: move desc
+                    input_schema_json: move schema
+                })
+            }
+        }
+    }
+    out
+}
+
+/// Extract concatenated text blocks from an MCP `tools/call` JSON-RPC response.
+pub fn extract_mcp_tool_text(json_txt: str) -> str fails { ada.auto.AdaError } {
+    let doc = std.json.Doc.parse(json_txt) catch {
+        _ => fail .Runtime { message: "invalid JSON from MCP tools/call: ${ada.auto.clip_utf8(json_txt, 300)}" }
+    }
+    let root = doc.root()
+    if root.get("error") is .Some(err_v) {
+        let msg = match err_v.get("message") { .Some(m) => m.as_str() ?? "tool call error", .None => "tool call error" }
+        fail .Runtime { message: "Monarch MCP tool error: $msg" }
+    }
+    if root.get("result") is .Some(res) {
+        let parts: Vec<str> = []
+        if res.get("content") is .Some(arr) {
+            let it = arr.elems()
+            while it.next(arr) is .Some(item) {
+                if item.get("text") is .Some(tv) {
+                    let s = tv.as_str() ?? ""
+                    if !s.is_empty() { parts.push(move s) }
+                }
+            }
+        }
+        if !parts.is_empty() {
+            return std.text.join(parts, "\n")
+        }
+        if res.get("structuredContent") is .Some(sc) {
+            return std.json.encode(sc.to_value())
+        }
+        return std.json.encode(res.to_value())
+    }
+    json_txt.clone()
+}
+
+/// Call a single read-only Monarch MCP tool (enforces local read-only guard + OAuth `mcp:read`).
+pub fn monarch_call_tool(
+    cfg: ada.auto.AppConfig,
+    tool_name: str,
+    args_json: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ada.auto.AdaError } {
+    if !is_read_only_mcp_tool(tool_name) {
+        fail .Config { message: "refusing non-read-only MCP tool '$tool_name' (Ada finance is strictly read-only)" }
+    }
+    let token = monarch_get_access_token(cfg)?
+    let sid = monarch_mcp_init_session(cfg, token)?
+    monarch_call_tool_with_session(cfg, token, sid, tool_name, args_json)?
+}
+
+pub fn monarch_call_tool_with_session(
+    cfg: ada.auto.AppConfig,
+    token: str,
+    sid: str,
+    tool_name: str,
+    args_json: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ada.auto.AdaError } {
+    if !is_read_only_mcp_tool(tool_name) {
+        fail .Config { message: "refusing non-read-only MCP tool '$tool_name' (Ada finance is strictly read-only)" }
+    }
+    let clean_args = if args_json.trim().is_empty() { "{}" } else { args_json.trim() }
+    let req = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":${std.json.encode(tool_name)},\"arguments\":$clean_args}}"
+    let (raw_resp, _sid2) = mcp_post(cfg, token, sid, req)?
+    let json_txt = extract_mcp_json_payload(raw_resp)
+    extract_mcp_tool_text(json_txt)?
+}
+
+priv fn iso_date_days_ago(days_ago: i64) -> str needs { std.sys.Clock } {
+    let now_sec: i64 = std.time.wall_ns() / 1_000_000_000
+    let target = now_sec - (days_ago * 86_400)
+    // Civil date from Unix days (Howard Hinnant algorithm).
+    let z = (target / 86_400) + 719_468
+    let era = if z >= 0 { z / 146_097 } else { (z - 146_096) / 146_097 }
+    let doe = z - era * 146_097
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let yr = if m <= 2 { y + 1 } else { y }
+    let ms = if m < 10 { "0$m" } else { "$m" }
+    let ds = if d < 10 { "0$d" } else { "$d" }
+    "$yr-$ms-$ds"
+}
+
+/// Build a read-only personal finance snapshot by querying core Monarch MCP tools.
+pub fn build_finance_snapshot_markdown(
+    cfg: ada.auto.AppConfig,
+    days: i64,
+    verbose: bool,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { ada.auto.AdaError } {
+    let token = monarch_get_access_token(cfg)?
+    let sid = monarch_mcp_init_session(cfg, token)?
+    let today = iso_date_days_ago(0)
+    let start_window = iso_date_days_ago(days)
+    let start_90 = iso_date_days_ago(90)
+    let start_30 = iso_date_days_ago(30)
+
+    let b = std.text.Builder.new()
+    b.push_str("# Personal Finance Snapshot (Monarch Read-Only MCP, as of $today)\n\n")
+
+    let calls: Vec<(str, str, u64)> = [
+        ("GetAccounts", "{\"intent\":\"net_worth_tracking\"}", 10_000),
+        ("GetRecurring", "{\"intent\":\"bills_and_subscriptions\",\"include_liabilities\":true,\"include_pending\":true}", 14_000),
+        ("GetCashFlow", "{\"intent\":\"cash_flow_planning\",\"start_date\":\"$start_90\",\"end_date\":\"$today\",\"base_query\":\"{\\\"group_by_time\\\":\\\"month\\\"}\"}", 10_000),
+        ("GetSpendingByCategory", "{\"intent\":\"spending_analysis\",\"start_date\":\"$start_window\",\"end_date\":\"$today\"}", 12_000),
+        ("GetBudget", "{\"intent\":\"budgeting\",\"start_date\":\"$start_30\",\"end_date\":\"$today\",\"include_actuals\":true}", 10_000),
+        ("GetTransactions", "{\"intent\":\"spending_analysis\",\"start_date\":\"$start_30\",\"end_date\":\"$today\",\"limit\":80}", 18_000),
+    ]
+
+    for spec in calls {
+        let tname = spec.0
+        let targs = spec.1
+        let max_bytes = spec.2
+        if verbose {
+            std.sys.Stdio.eprintln("[finance] Calling read-only Monarch MCP tool: $tname...")
+        }
+        let res_txt = monarch_call_tool_with_session(cfg, token, sid, tname, targs) catch {
+            e => "(skipped $tname: ${e.describe()})"
+        }
+        b.push_str("## $tname\n")
+        b.push_str(ada.auto.clip_utf8(res_txt, max_bytes))
+        b.push_str("\n\n")
+    }
+
+    b.to_str()
+}

@@ -1,0 +1,39 @@
+namespace ada.finance
+
+test "Monarch PKCE S256, read-only OAuth URL, MCP SSE parsing, and write guard" {
+    // RFC 7636 Appendix B test vector:
+    let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+    assert pkce_s256_challenge(verifier) == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+
+    let auth_url = build_monarch_auth_url(
+        "cid-123",
+        "http://localhost:8765/callback",
+        "chal-xyz",
+        "st-999",
+    )
+    assert auth_url.contains("scope=mcp%3Aread")
+    assert !auth_url.contains("mcp%3Awrite")
+    assert auth_url.contains("code_challenge_method=S256")
+
+    let sse = "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Checking: $1,234.56\"}]}}\r\n\r\n"
+    let extracted = extract_mcp_json_payload(sse)
+    assert extract_mcp_tool_text(extracted)? == "Checking: $1,234.56"
+
+    let hdrs = "HTTP/2 200\r\ncontent-type: text/event-stream\r\nMcp-Session-Id: sess-abc-123\r\n\r\n"
+    assert extract_mcp_session_id(hdrs) == "sess-abc-123"
+
+    assert is_read_only_mcp_tool("GetAccounts")
+    assert is_read_only_mcp_tool("GetTransactions")
+    assert is_read_only_mcp_tool("GetRecurring")
+    assert is_read_only_mcp_tool("ListRules")
+    assert !is_read_only_mcp_tool("UpdateTransaction")
+    assert !is_read_only_mcp_tool("DeleteCategory")
+    assert !is_read_only_mcp_tool("CreateBudget")
+    assert !is_read_only_mcp_tool("SetBudgetAmount")
+    assert !is_read_only_mcp_tool("AllocateToGoal")
+    assert !is_read_only_mcp_tool("BulkUpdateTransactions")
+    assert !is_read_only_mcp_tool("CloseAccount")
+    assert !is_read_only_mcp_tool("SaveReport")
+    assert !is_read_only_mcp_tool("UpsertBusinessEntity")
+    assert !is_read_only_mcp_tool("ReportIssue")
+}

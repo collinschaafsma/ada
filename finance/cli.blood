@@ -1,0 +1,193 @@
+namespace ada.finance
+
+priv fn println_out(s: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$s\n").view_of())
+}
+
+priv fn print_finance_usage() needs { std.sys.Stdio } {
+    println_out("""
+Usage: ada finance <command> [options]
+
+Commands:
+  auth [--start | --code URL]   Connect Monarch Money via read-only OAuth2 PKCE (scope=mcp:read)
+  status                        Show Monarch connection & token status
+  tools                         List available read-only Monarch MCP tools & schemas
+  call <tool> [json_args]       Call a read-only Monarch MCP tool directly
+  snapshot [--days 60] [-v]     Dump a read-only Monarch financial snapshot (for briefs/review)
+""")
+}
+
+priv fn read_stdin_line() -> str needs { std.sys.Stdio } fails { ada.auto.AdaError } {
+    let buf = std.bytes.Bytes.with_capacity(512)
+    let tmp = std.bytes.Bytes.with_capacity(512)
+    loop {
+        tmp.clear()
+        let n = std.sys.Stdio.read_in(mut tmp) catch {
+            _ => fail .Io { message: "failed reading authorization code from stdin" }
+        }
+        if n == 0 { break }
+        let done: bool = false
+        for b in tmp.view_of() {
+            if b == '\n' {
+                done = true
+                break
+            }
+            if b != '\r' { buf.push_byte(b) }
+        }
+        if done { break }
+    }
+    buf.to_str() catch {
+        _ => fail .Config { message: "invalid UTF-8 in authorization code" }
+    }
+}
+
+pub fn dispatch_finance_cli(
+    cfg: ada.auto.AppConfig,
+    args: Vec<str>,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { ada.auto.AdaError } {
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+        print_finance_usage()
+        return 0
+    }
+    let sub = args[0].clone()
+    let rest: Vec<str> = []
+    for k in 1..args.len() { rest.push(args[k].clone()) }
+
+    match sub {
+        "auth" => cmd_finance_auth(cfg, rest)?
+        "status" => cmd_finance_status(cfg)
+        "tools" => cmd_finance_tools(cfg)?
+        "call" => cmd_finance_call(cfg, rest)?
+        "snapshot" => cmd_finance_snapshot(cfg, rest)?
+        _ => {
+            std.sys.Stdio.eprintln("Unknown command: ada finance $sub")
+            print_finance_usage()
+            2
+        }
+    }
+}
+
+priv fn cmd_finance_auth(
+    cfg: ada.auto.AppConfig,
+    args: Vec<str>,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { ada.auto.AdaError } {
+    let start_only: bool = false
+    let code_override: str = ""
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--start" {
+            start_only = true
+        } else if a == "--code" && i + 1 < args.len() {
+            code_override = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        i += 1
+    }
+
+    if !code_override.is_empty() {
+        let store = monarch_complete_auth(cfg, code_override)?
+        println_out("Connected Monarch Money (read-only scope='${store.scope}').")
+        println_out("Saved tokens (chmod 600) to ${monarch_token_path(cfg)}.")
+        return 0
+    }
+
+    let url = monarch_start_auth(cfg)?
+    if start_only {
+        println_out(url)
+        return 0
+    }
+
+    println_out("""
+1. Open this URL in your browser (signed into Monarch Money):
+
+   $url
+
+2. Click Allow (read-only `mcp:read` scope only).
+3. Your browser will redirect to http://127.0.0.1:8765/callback?code=...
+   (Over SSH, "connection refused" is expected.)
+4. Paste the FULL redirected URL below:
+""")
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("Redirect URL (or code): ").view_of())
+    let raw = read_stdin_line()?
+    let store = monarch_complete_auth(cfg, raw)?
+    println_out("Connected Monarch Money (read-only scope='${store.scope}').")
+    println_out("Saved tokens (chmod 600) to ${monarch_token_path(cfg)}.")
+    0
+}
+
+priv fn cmd_finance_status(cfg: ada.auto.AppConfig) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let path = monarch_token_path(cfg)
+    if !(std.sys.Fs.exists(path) ?? false) {
+        println_out("Monarch Money: not connected. Run `ada finance auth` to authorize read-only access.")
+        return 0
+    }
+    let raw = std.sys.Fs.read_text(path) ?? ""
+    let st = std.json.decode<MonarchTokenStore>(raw) catch {
+        _ => {
+            println_out("Monarch Money: token file unreadable ($path).")
+            return 1
+        }
+    }
+    let now_sec: i64 = std.time.wall_ns() / 1_000_000_000
+    let rem_min = (st.expires_at - now_sec) / 60
+    let has_ref = if st.refresh_token.is_empty() { "no" } else { "yes" }
+    println_out("Monarch Money: connected")
+    println_out("  Token file:    $path")
+    println_out("  Scope:         ${st.scope}")
+    println_out("  Refresh token: $has_ref")
+    println_out("  Expires in:    ${rem_min} min (auto-refreshes)")
+    0
+}
+
+priv fn cmd_finance_tools(cfg: ada.auto.AppConfig) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { ada.auto.AdaError } {
+    let tools = monarch_list_tools(cfg)?
+    println_out("Monarch MCP tools (${tools.len()}):")
+    for t in tools {
+        let ro = if is_read_only_mcp_tool(t.name) { "read-only" } else { "BLOCKED-write" }
+        println_out("  - ${t.name} [$ro]")
+        if !t.description.is_empty() {
+            println_out("    ${ada.auto.clip_utf8(t.description, 160)}")
+        }
+        println_out("    schema: ${ada.auto.clip_utf8(t.input_schema_json, 240)}")
+    }
+    0
+}
+
+priv fn cmd_finance_call(
+    cfg: ada.auto.AppConfig,
+    args: Vec<str>,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { ada.auto.AdaError } {
+    if args.is_empty() {
+        fail .Config { message: "usage: ada finance call <tool_name> [json_args]" }
+    }
+    let tool_name = args[0].clone()
+    let args_json = if args.len() > 1 { args[1].clone() } else { "{}" }
+    let out = monarch_call_tool(cfg, tool_name, args_json)?
+    println_out(out)
+    0
+}
+
+priv fn cmd_finance_snapshot(
+    cfg: ada.auto.AppConfig,
+    args: Vec<str>,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { ada.auto.AdaError } {
+    let days: i64 = 60
+    let verbose: bool = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--days" && i + 1 < args.len() {
+            let parsed: Option<i64> = try std.num.parse_i64(args[i + 1])
+            if parsed is .Some(n) && n > 0 { days = n }
+            i += 2
+            continue
+        }
+        if a == "-v" || a == "--verbose" { verbose = true }
+        i += 1
+    }
+    let md = build_finance_snapshot_markdown(cfg, days, verbose)?
+    println_out(md)
+    0
+}

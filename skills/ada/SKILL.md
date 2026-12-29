@@ -8,8 +8,10 @@ description: >-
   "check what Ada archived", "undo an archived email", "subscription audit", "open loops"),
   capture quick thoughts/errands/workouts ("capture ...", "brain dump", "jot this down",
   "remind me to ...", "log a ride/workout", "new goal for this week", "show my goals",
-  "weekly review"), add or study items in the learning queue ("add to learning queue", "deep
-  dive"), open the Ada dashboard (`ada dash`), or add new modules/jobs to Ada.
+  "weekly review"), review personal finances/recurring bills/spending via Monarch Money
+  ("check my finances", "recurring bills", "where did I overspend", "finance brief"), add
+  or study items in the learning queue ("add to learning queue", "deep dive"), open the Ada
+  dashboard (`ada dash`), or add new modules/jobs to Ada.
 ---
 
 # Ada — Personal Assistant Runbook
@@ -154,7 +156,19 @@ ada dash          # interactive full-screen TUI (1-5 tabs, j/k, d=done, r=refres
 ada dash --once   # single-frame snapshot
 ```
 
-### 4. Timers, Status & Logs
+### 4. Personal Finance (Monarch Money Read-Only MCP)
+Strictly read-only (`mcp:read` OAuth2 PKCE + local `Get*`/`List*` tool allowlist; tokens stored `chmod 600` in `~/.local/share/ada/tokens/monarch.json`):
+```bash
+ada finance auth                                         # one-time SSH-friendly OAuth2 PKCE login
+ada finance status                                       # verify scope=mcp:read & token refresh
+ada finance tools                                        # list Monarch MCP tools (write tools blocked)
+ada finance snapshot --days 60 -v                        # accounts, recurring bills, cash flow, budget, recent txns
+ada finance call GetRecurring '{"intent":"bills_and_subscriptions"}'
+ada finance call GetSpendingByCategory '{"intent":"spending_analysis","start_date":"2026-12-01","end_date":"2026-12-31"}'
+ada auto run personal-finance-brief --dry-run --print -v # preview weekly finance & recurring bills brief
+```
+
+### 5. Timers, Status & Logs
 ```bash
 ada auto list
 ada auto status
