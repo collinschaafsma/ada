@@ -495,11 +495,16 @@ pub fn build_weekly_review_context(
     }
     out.push("\n## Workouts Logged (${recent_w.len()} sessions, ${total_mins} min total)\n")
     if recent_w.is_empty() {
-        out.push("- (No workouts logged in the last $days days)\n")
+        out.push("- (No manual workouts logged in the last $days days)\n")
     } else {
         for w in recent_w {
             out.push("- ${ada.auto.clip_utf8(w.logged_at, 10)}: ${w.activity} (${w.duration_min}m) ${w.notes}\n")
         }
+    }
+
+    let strava_sec = ada.strava.format_strava_review_section(cfg, days)
+    if !strava_sec.is_empty() {
+        out.push(strava_sec)
     }
 
     // 3. Captures & Errands

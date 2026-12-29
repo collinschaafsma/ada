@@ -19,6 +19,7 @@ Commands:
   mail <subcommand>         Manage inbox triage, radar & audits (`ada mail --help`)
   cal <today|prep>          Upcoming Google Calendar meetings & morning prep brief
   finance <subcommand>      Read-only Monarch Money MCP integration (`ada finance --help`)
+  strava <subcommand>       Read-only Strava rides/hikes/gear sync (`ada strava --help`)
   cap [text...|list|done]   Quick voice/CLI capture into SQLite (`ada cap --help`)
   goals [add|list|done]     Track active company/health/learning goals
   workout [act mins notes]  Log cycling, dirtbike, or gym workouts
@@ -100,6 +101,7 @@ priv fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.s
         "mail" => ada.mail.dispatch_mail_cli(cfg, rest)?
         "cal" | "calendar" => ada.mail.dispatch_cal_cli(cfg, rest)?
         "finance" | "fin" | "monarch" => ada.finance.dispatch_finance_cli(cfg, rest)?
+        "strava" => ada.strava.dispatch_strava_cli(cfg, rest)?
         "cap" | "capture" => ada.life.dispatch_cap_cli(cfg, rest)?
         "goals" | "goal" => ada.life.dispatch_goals_cli(cfg, rest)?
         "workout" | "workouts" => ada.life.dispatch_workout_cli(cfg, rest)?

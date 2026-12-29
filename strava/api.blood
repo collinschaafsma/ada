@@ -1,0 +1,170 @@
+namespace ada.strava
+
+priv fn escape_curl_cfg(s: str) -> str {
+    s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "").replace("\r", "")
+}
+
+/// Authenticated read-only GET against Strava API v3 (Bearer token passed via curl stdin config).
+pub fn strava_api_get(
+    token: str,
+    url: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ada.auto.AdaError } {
+    let curl = ada.auto.find_in_path("curl") ?? ""
+    if curl.is_empty() {
+        fail .Runtime { message: "curl not found in PATH for Strava API" }
+    }
+    let cmd = std.sys.command(curl)
+    std.sys.arg(mut cmd, "-fsS")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "25")
+    std.sys.arg(mut cmd, "--config")
+    std.sys.arg(mut cmd, "-")
+
+    let cfg_body = "url = \"${escape_curl_cfg(url)}\"\nheader = \"Authorization: Bearer ${escape_curl_cfg(token)}\"\n"
+    let child = std.sys.spawn_stdin(cmd) catch {
+        _ => fail .Runtime { message: "failed spawning curl for Strava API GET" }
+    }
+    let wrote = try {
+        child.write_all(std.bytes.of_str(cfg_body).view_of())?
+        true
+    } catch {
+        _ => false
+    }
+    if !wrote {
+        child.abort()
+        fail .Runtime { message: "failed piping auth header to curl for Strava API" }
+    }
+    child.close_stdin()
+    let out = child.close() catch {
+        _ => fail .Runtime { message: "failed waiting for Strava API response" }
+    }
+    let ok = match out.status { .Code { code } => code == 0, _ => false }
+    if !ok {
+        fail .Runtime { message: "Strava API GET failed: ${ada.auto.clip_utf8(out.stderr.trim(), 300)}" }
+    }
+    out.stdout
+}
+
+priv fn node_f64(n: std.json.DocNode, key: str) -> f64 {
+    if n.get(key) is .Some(v) {
+        if v.as_f64() is .Some(f) { return f }
+        if v.as_i64() is .Some(i) { return i.to_f64() }
+    }
+    0.0
+}
+
+priv fn node_i64(n: std.json.DocNode, key: str) -> i64 {
+    if n.get(key) is .Some(v) {
+        if v.as_i64() is .Some(i) { return i }
+    }
+    0
+}
+
+priv fn node_str(n: std.json.DocNode, key: str) -> str {
+    if n.get(key) is .Some(v) {
+        return v.as_str() ?? ""
+    }
+    ""
+}
+
+/// Parse Strava `/api/v3/athlete/activities` JSON array into `Vec<StravaActivity>`.
+pub fn parse_strava_activities_json(json_text: str) -> Vec<StravaActivity> {
+    let out: Vec<StravaActivity> = []
+    let doc = std.json.Doc.parse(json_text) catch { _ => return out }
+    let root = doc.root()
+    let it = root.elems()
+    while it.next(root) is .Some(a) {
+        let sid = node_i64(a, "id")
+        if sid <= 0 { continue }
+        let sport = node_str(a, "sport_type")
+        let final_sport = if !sport.is_empty() { sport } else { node_str(a, "type") }
+        let start_utc = node_str(a, "start_date")
+        let start_local = node_str(a, "start_date_local")
+        let epoch: i64 = if (try std.time.parse_rfc3339(start_utc)) is .Ok(ts) {
+            ts.ns / 1_000_000_000
+        } else if (try std.time.parse_rfc3339(start_local)) is .Ok(ts2) {
+            ts2.ns / 1_000_000_000
+        } else {
+            0
+        }
+        let trainer = match a.get("trainer") { .Some(v) => v.as_bool() ?? false, .None => false }
+        out.push(StravaActivity {
+            strava_id: sid
+            name: node_str(a, "name")
+            sport_type: move final_sport
+            start_date_local: if !start_local.is_empty() { start_local } else { start_utc }
+            start_epoch: epoch
+            moving_sec: node_i64(a, "moving_time")
+            elapsed_sec: node_i64(a, "elapsed_time")
+            distance_m: node_f64(a, "distance")
+            elevation_m: node_f64(a, "total_elevation_gain")
+            avg_hr: node_f64(a, "average_heartrate")
+            max_hr: node_f64(a, "max_heartrate")
+            avg_watts: node_f64(a, "average_watts")
+            weighted_watts: node_f64(a, "weighted_average_watts")
+            kilojoules: node_f64(a, "kilojoules")
+            gear_id: node_str(a, "gear_id")
+            trainer
+        })
+    }
+    out
+}
+
+/// Parse bikes & shoes from Strava `/api/v3/athlete` JSON response.
+pub fn parse_strava_gear_json(json_text: str) -> Vec<StravaGear> {
+    let out: Vec<StravaGear> = []
+    let doc = std.json.Doc.parse(json_text) catch { _ => return out }
+    let root = doc.root()
+    let groups: Vec<(str, str)> = [("bikes", "bike"), ("shoes", "shoes")]
+    for gspec in groups {
+        if root.get(gspec.0) is .Some(arr) {
+            let it = arr.elems()
+            while it.next(arr) is .Some(g) {
+                let gid = node_str(g, "id")
+                if gid.is_empty() { continue }
+                let prim = match g.get("primary") { .Some(v) => v.as_bool() ?? false, .None => false }
+                out.push(StravaGear {
+                    gear_id: move gid
+                    name: node_str(g, "name")
+                    gear_type: gspec.1.clone()
+                    distance_m: node_f64(g, "distance")
+                    is_primary: prim
+                })
+            }
+        }
+    }
+    out
+}
+
+/// Fetch athlete activities after `after_epoch` (paginated, up to `max_pages` * 200).
+pub fn strava_fetch_activities(
+    token: str,
+    after_epoch: i64,
+    max_pages: u64,
+) -> Vec<StravaActivity> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ada.auto.AdaError } {
+    let all: Vec<StravaActivity> = []
+    let pages = if max_pages > 0 { max_pages } else { 5 }
+    for p in 1..(pages + 1) {
+        let url = if after_epoch > 0 {
+            "https://www.strava.com/api/v3/athlete/activities?after=$after_epoch&per_page=200&page=$p"
+        } else {
+            "https://www.strava.com/api/v3/athlete/activities?per_page=200&page=$p"
+        }
+        let body = strava_api_get(token, url)?
+        let batch = parse_strava_activities_json(body)
+        let n = batch.len()
+        for act in batch {
+            all.push(act.clone())
+        }
+        if n < 200 { break }
+    }
+    all
+}
+
+/// Fetch bikes/shoes from Strava `/api/v3/athlete`.
+pub fn strava_fetch_athlete_gear(
+    token: str,
+) -> Vec<StravaGear> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ada.auto.AdaError } {
+    let body = strava_api_get(token, "https://www.strava.com/api/v3/athlete")?
+    parse_strava_gear_json(body)
+}

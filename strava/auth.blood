@@ -1,0 +1,192 @@
+namespace ada.strava
+
+const STRAVA_AUTHORIZE_URL: str = "https://www.strava.com/oauth/authorize"
+const STRAVA_TOKEN_URL: str = "https://www.strava.com/oauth/token"
+const STRAVA_REDIRECT_URI: str = "http://localhost:8765/callback"
+const STRAVA_READONLY_SCOPE: str = "read,activity:read_all,profile:read_all"
+
+pub fn strava_token_path(cfg: ada.auto.AppConfig) -> str {
+    std.path.join(std.path.join(cfg.data_dir, "tokens"), "strava.json")
+}
+
+pub fn strava_client_creds(cfg: ada.auto.AppConfig) -> (str, str) needs { std.sys.Env } fails { ada.auto.AdaError } {
+    let cid = ada.auto.expand_env_str(r"${STRAVA_CLIENT_ID}", cfg.env_overrides).trim()
+    let csec = ada.auto.expand_env_str(r"${STRAVA_CLIENT_SECRET}", cfg.env_overrides).trim()
+    if cid.is_empty() || csec.is_empty() {
+        fail .Config {
+            message: "missing STRAVA_CLIENT_ID or STRAVA_CLIENT_SECRET in ~/.config/ada/.env. Create a personal API app at https://www.strava.com/settings/api first."
+        }
+    }
+    (move cid, move csec)
+}
+
+/// Build Strava OAuth2 authorization URL strictly limited to read-only scopes.
+pub fn build_strava_auth_url(client_id: str, redirect_uri: str) -> str {
+    let cid = ada.mail.url_encode(client_id)
+    let ruri = ada.mail.url_encode(redirect_uri)
+    let sc = ada.mail.url_encode(STRAVA_READONLY_SCOPE)
+    "$STRAVA_AUTHORIZE_URL?client_id=$cid&redirect_uri=$ruri&response_type=code&approval_prompt=auto&scope=$sc"
+}
+
+priv fn save_strava_tokens(
+    path: str,
+    store: StravaTokenStore,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ada.auto.AdaError } {
+    let parent = std.path.parent(path) catch { std.NotFound => "" }
+    if !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent) catch {
+            _ => fail .Io { message: "failed creating directory $parent" }
+        }
+    }
+    let encoded = std.json.encode(store)
+    std.sys.write_text(path, "$encoded\n") catch {
+        _ => fail .Io { message: "failed writing Strava token file $path" }
+    }
+    if ada.auto.find_in_path("chmod") is .Some(chmod_bin) {
+        let ch = std.sys.command(chmod_bin)
+        std.sys.arg(mut ch, "600")
+        std.sys.arg(mut ch, path)
+        let _ = try std.sys.Process.run_status(ch)
+    }
+}
+
+priv fn post_strava_oauth_form(
+    form_body: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ada.auto.AdaError } {
+    let curl = ada.auto.find_in_path("curl") ?? ""
+    if curl.is_empty() {
+        fail .Runtime { message: "curl not found in PATH for Strava OAuth" }
+    }
+    let cmd = std.sys.command(curl)
+    std.sys.arg(mut cmd, "-sS")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "25")
+    std.sys.arg(mut cmd, "-X")
+    std.sys.arg(mut cmd, "POST")
+    std.sys.arg(mut cmd, "-H")
+    std.sys.arg(mut cmd, "Content-Type: application/x-www-form-urlencoded")
+    std.sys.arg(mut cmd, "--data-binary")
+    std.sys.arg(mut cmd, "@-")
+    std.sys.arg(mut cmd, STRAVA_TOKEN_URL)
+
+    let child = std.sys.spawn_stdin(cmd) catch {
+        _ => fail .Runtime { message: "failed spawning curl for Strava OAuth" }
+    }
+    let wrote = try {
+        child.write_all(std.bytes.of_str(form_body).view_of())?
+        true
+    } catch {
+        _ => false
+    }
+    if !wrote {
+        child.abort()
+        fail .Runtime { message: "failed piping Strava OAuth form to curl" }
+    }
+    child.close_stdin()
+    let out = child.close() catch {
+        _ => fail .Runtime { message: "failed waiting for Strava OAuth response" }
+    }
+    let ok = match out.status { .Code { code } => code == 0, _ => false }
+    if !ok {
+        fail .Runtime { message: "Strava OAuth request failed: ${ada.auto.clip_utf8(out.stderr.trim(), 300)}" }
+    }
+    out.stdout
+}
+
+/// Complete Strava OAuth2 authorization code exchange and persist tokens (`chmod 600`).
+pub fn strava_complete_auth(
+    cfg: ada.auto.AppConfig,
+    code_or_url: str,
+) -> StravaTokenStore needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ada.auto.AdaError } {
+    let (cid, csec) = strava_client_creds(cfg)?
+    let code = ada.mail.extract_oauth_code(code_or_url)
+    if code.is_empty() {
+        fail .Config { message: "could not extract Strava OAuth authorization code" }
+    }
+    let form = "client_id=${ada.mail.url_encode(cid)}&client_secret=${ada.mail.url_encode(csec)}&code=${ada.mail.url_encode(code)}&grant_type=authorization_code"
+    let resp = post_strava_oauth_form(form)?
+    let doc = std.json.Doc.parse(resp) catch {
+        _ => fail .Runtime { message: "invalid JSON from Strava OAuth token endpoint: ${ada.auto.clip_utf8(resp, 300)}" }
+    }
+    let root = doc.root()
+    if root.get("errors") is .Some(_) {
+        let msg = match root.get("message") { .Some(m) => m.as_str() ?? "Strava OAuth error", .None => "Strava OAuth error" }
+        fail .Runtime { message: "Strava OAuth rejected code: $msg" }
+    }
+    let access_tok = match root.get("access_token") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let refresh_tok = match root.get("refresh_token") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let expires_at = match root.get("expires_at") { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+    if access_tok.is_empty() || refresh_tok.is_empty() {
+        fail .Runtime { message: "Strava OAuth response missing access_token or refresh_token: ${ada.auto.clip_utf8(resp, 300)}" }
+    }
+
+    let aid: i64 = 0
+    let aname: str = ""
+    if root.get("athlete") is .Some(ath) {
+        aid = match ath.get("id") { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+        let first = match ath.get("firstname") { .Some(v) => v.as_str() ?? "", .None => "" }
+        let last = match ath.get("lastname") { .Some(v) => v.as_str() ?? "", .None => "" }
+        aname = "$first $last".trim()
+    }
+
+    let store = StravaTokenStore {
+        access_token: move access_tok
+        refresh_token: move refresh_tok
+        expires_at
+        athlete_id: aid
+        athlete_name: move aname
+        scope: STRAVA_READONLY_SCOPE
+    }
+    save_strava_tokens(strava_token_path(cfg), store.clone())?
+    store
+}
+
+/// Return a valid Strava access token, automatically refreshing and saving rotated refresh tokens.
+pub fn strava_get_access_token(
+    cfg: ada.auto.AppConfig,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ada.auto.AdaError } {
+    let tok_path = strava_token_path(cfg)
+    if !(std.sys.Fs.exists(tok_path) ?? false) {
+        fail .Config { message: "Strava is not connected yet. Run `ada strava auth` first." }
+    }
+    let raw = std.sys.Fs.read_text(tok_path) catch {
+        _ => fail .Io { message: "failed reading $tok_path" }
+    }
+    let store = std.json.decode<StravaTokenStore>(raw) catch {
+        _ => fail .Config { message: "corrupted Strava token file $tok_path; re-run `ada strava auth`" }
+    }
+    let now_sec: i64 = std.time.wall_ns() / 1_000_000_000
+    if !store.access_token.is_empty() && store.expires_at > now_sec + 300 {
+        return store.access_token
+    }
+    if store.refresh_token.is_empty() {
+        fail .Config { message: "Strava access token expired and no refresh_token stored; re-run `ada strava auth`" }
+    }
+    let (cid, csec) = strava_client_creds(cfg)?
+    let form = "client_id=${ada.mail.url_encode(cid)}&client_secret=${ada.mail.url_encode(csec)}&refresh_token=${ada.mail.url_encode(store.refresh_token)}&grant_type=refresh_token"
+    let resp = post_strava_oauth_form(form)?
+    let doc = std.json.Doc.parse(resp) catch {
+        _ => fail .Runtime { message: "invalid JSON from Strava token refresh" }
+    }
+    let root = doc.root()
+    if root.get("errors") is .Some(_) {
+        let msg = match root.get("message") { .Some(m) => m.as_str() ?? "refresh failed", .None => "refresh failed" }
+        fail .Runtime { message: "Strava token refresh failed ($msg); re-run `ada strava auth`" }
+    }
+    let new_tok = match root.get("access_token") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let new_ref = match root.get("refresh_token") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let expires_at = match root.get("expires_at") { .Some(v) => v.as_i64() ?? (now_sec + 21_600), .None => now_sec + 21_600 }
+    if new_tok.is_empty() {
+        fail .Runtime { message: "Strava token refresh returned empty access_token" }
+    }
+    let updated = StravaTokenStore {
+        access_token: new_tok.clone()
+        refresh_token: if !new_ref.is_empty() { new_ref } else { store.refresh_token.clone() }
+        expires_at
+        athlete_id: store.athlete_id
+        athlete_name: store.athlete_name.clone()
+        scope: store.scope.clone()
+    }
+    save_strava_tokens(tok_path, updated)?
+    new_tok
+}

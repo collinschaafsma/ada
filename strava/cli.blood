@@ -1,0 +1,396 @@
+namespace ada.strava
+
+priv fn println_out(s: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$s\n").view_of())
+}
+
+priv fn pad_r(s: str, width: u64) -> str {
+    if s.len() >= width { return s.clone() }
+    let out = s.clone()
+    let rem = width - s.len()
+    for _ in 0..rem { out.push(" ") }
+    out
+}
+
+priv fn print_strava_usage() needs { std.sys.Stdio } {
+    println_out("""
+Usage: ada strava <command> [options]
+
+Commands:
+  auth [--start | --code URL]   Connect Strava via read-only OAuth2 (read,activity:read_all,profile:read_all)
+  status                        Show Strava connection, token expiry & synced counts
+  sync [--days 180] [-v]        Sync Strava activities & bikes/gear into ada.db
+  list [--days 30] [-n 20]      List recent synced rides, hikes & workouts
+  stats [--days 30]             Show training volume, elevation, sport split & bike mileage
+  gear                          Show bikes/shoes & lifetime mileage from Strava
+  sync-timer                    Install/enable 6-hour systemd --user timer (`ada-strava-sync.timer`)
+""")
+}
+
+priv fn read_stdin_line() -> str needs { std.sys.Stdio } fails { ada.auto.AdaError } {
+    let buf = std.bytes.Bytes.with_capacity(512)
+    let tmp = std.bytes.Bytes.with_capacity(512)
+    loop {
+        tmp.clear()
+        let n = std.sys.Stdio.read_in(mut tmp) catch {
+            _ => fail .Io { message: "failed reading authorization code from stdin" }
+        }
+        if n == 0 { break }
+        let done: bool = false
+        for b in tmp.view_of() {
+            if b == '\n' {
+                done = true
+                break
+            }
+            if b != '\r' { buf.push_byte(b) }
+        }
+        if done { break }
+    }
+    buf.to_str() catch {
+        _ => fail .Config { message: "invalid UTF-8 in authorization code" }
+    }
+}
+
+pub fn dispatch_strava_cli(
+    cfg: ada.auto.AppConfig,
+    args: Vec<str>,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { ada.auto.AdaError } {
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+        print_strava_usage()
+        return 0
+    }
+    let sub = args[0].clone()
+    let rest: Vec<str> = []
+    for k in 1..args.len() { rest.push(args[k].clone()) }
+
+    match sub {
+        "auth" => cmd_strava_auth(cfg, rest)?
+        "status" => cmd_strava_status(cfg)?
+        "sync" => cmd_strava_sync(cfg, rest)?
+        "list" => cmd_strava_list(cfg, rest)?
+        "stats" => cmd_strava_stats(cfg, rest)?
+        "gear" => cmd_strava_gear(cfg)?
+        "sync-timer" => cmd_strava_sync_timer()?
+        _ => {
+            std.sys.Stdio.eprintln("Unknown command: ada strava $sub")
+            print_strava_usage()
+            2
+        }
+    }
+}
+
+priv fn cmd_strava_auth(
+    cfg: ada.auto.AppConfig,
+    args: Vec<str>,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { ada.auto.AdaError } {
+    let start_only: bool = false
+    let code_override: str = ""
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--start" {
+            start_only = true
+        } else if a == "--code" && i + 1 < args.len() {
+            code_override = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        i += 1
+    }
+
+    if !code_override.is_empty() {
+        let store = strava_complete_auth(cfg, code_override)?
+        println_out("Connected Strava athlete '${store.athlete_name}' (id=${store.athlete_id}, scope='${store.scope}').")
+        println_out("Saved tokens (chmod 600) to ${strava_token_path(cfg)}.")
+        return 0
+    }
+
+    let (cid, _csec) = strava_client_creds(cfg)?
+    let url = build_strava_auth_url(cid, STRAVA_REDIRECT_URI)
+    if start_only {
+        println_out(url)
+        return 0
+    }
+
+    println_out("""
+1. Open this URL in your browser (signed into Strava):
+
+   $url
+
+2. Click Authorize (read-only scopes: read, activity:read_all, profile:read_all).
+3. Ignore the expected "connection refused" on http://localhost:8765/callback?code=...
+4. Paste the FULL redirected URL below:
+""")
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("Redirect URL (or code): ").view_of())
+    let raw = read_stdin_line()?
+    let store = strava_complete_auth(cfg, raw)?
+    println_out("Connected Strava athlete '${store.athlete_name}' (id=${store.athlete_id}, scope='${store.scope}').")
+    println_out("Saved tokens (chmod 600) to ${strava_token_path(cfg)}.")
+    0
+}
+
+priv fn cmd_strava_status(cfg: ada.auto.AppConfig) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ada.auto.AdaError } {
+    let path = strava_token_path(cfg)
+    if !(std.sys.Fs.exists(path) ?? false) {
+        println_out("Strava: not connected. Add STRAVA_CLIENT_ID & STRAVA_CLIENT_SECRET to ~/.config/ada/.env, then run `ada strava auth`.")
+        return 0
+    }
+    let raw = std.sys.Fs.read_text(path) ?? ""
+    let st = std.json.decode<StravaTokenStore>(raw) catch {
+        _ => {
+            println_out("Strava: token file unreadable ($path).")
+            return 1
+        }
+    }
+    let now_sec: i64 = std.time.wall_ns() / 1_000_000_000
+    let rem_min = (st.expires_at - now_sec) / 60
+    let db = open_strava_db(cfg.db_path())?
+    defer bsqlite.Database.close(move db)
+    let cnt = strava_db_count(mut db)?
+    let gear = strava_db_list_gear(mut db)?
+
+    println_out("Strava: connected")
+    println_out("  Athlete:    ${st.athlete_name} (id=${st.athlete_id})")
+    println_out("  Scope:      ${st.scope}")
+    println_out("  Expires in: ${rem_min} min (auto-refreshes)")
+    println_out("  Synced DB:  $cnt activities, ${gear.len()} gear item(s)")
+    0
+}
+
+priv fn cmd_strava_sync(
+    cfg: ada.auto.AppConfig,
+    args: Vec<str>,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { ada.auto.AdaError } {
+    let days: i64 = 180
+    let verbose: bool = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--days" && i + 1 < args.len() {
+            let parsed: Option<i64> = try std.num.parse_i64(args[i + 1])
+            if parsed is .Some(d) && d >= 0 { days = d }
+            i += 2
+            continue
+        }
+        if a == "-v" || a == "--verbose" { verbose = true }
+        i += 1
+    }
+
+    let token = strava_get_access_token(cfg)?
+    let now_sec: i64 = std.time.wall_ns() / 1_000_000_000
+    let after_epoch: i64 = if days > 0 { now_sec - (days * 86_400) } else { 0 }
+
+    if verbose {
+        std.sys.Stdio.eprintln("[strava] Fetching athlete gear & activities (last $days days)...")
+    }
+    let gear = strava_fetch_athlete_gear(token)?
+    let acts = strava_fetch_activities(token, after_epoch, 5)?
+
+    let db = open_strava_db(cfg.db_path())?
+    defer bsqlite.Database.close(move db)
+    let saved_g = strava_db_upsert_gear(mut db, gear.clone())?
+    let saved_a = strava_db_upsert_activities(mut db, acts.clone())?
+    let total_a = strava_db_count(mut db)?
+
+    println_out("[strava] Synced $saved_a activity(ies) and $saved_g gear item(s) ($total_a total in ada.db).")
+    if !acts.is_empty() {
+        let show = if acts.len() < 8 { acts.len() } else { 8 }
+        println_out("\nMost recent:")
+        for k in 0..show {
+            let a = acts[k]
+            let day = ada.auto.clip_utf8(a.start_date_local, 10)
+            let mi = fmt_tenths(meters_to_miles(a.distance_m))
+            let ft = meters_to_feet(a.elevation_m)
+            let dur = format_duration_hm(a.moving_sec)
+            println_out("  $day  ${pad_r(a.sport_type, 16)} ${pad_r("${mi} mi", 9)} ${pad_r("${ft} ft", 9)} ${pad_r(dur, 8)} ${a.name}")
+        }
+    }
+    0
+}
+
+priv fn cmd_strava_list(
+    cfg: ada.auto.AppConfig,
+    args: Vec<str>,
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ada.auto.AdaError } {
+    let days: i64 = 30
+    let limit: u64 = 25
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--days" && i + 1 < args.len() {
+            let parsed: Option<i64> = try std.num.parse_i64(args[i + 1])
+            if parsed is .Some(d) && d > 0 { days = d }
+            i += 2
+            continue
+        }
+        if (a == "-n" || a == "--limit") && i + 1 < args.len() {
+            let parsed: Option<u64> = try std.num.parse_u64(args[i + 1])
+            if parsed is .Some(n) && n > 0 { limit = n }
+            i += 2
+            continue
+        }
+        i += 1
+    }
+
+    let db = open_strava_db(cfg.db_path())?
+    defer bsqlite.Database.close(move db)
+    let now_sec: i64 = std.time.wall_ns() / 1_000_000_000
+    let acts = strava_db_list_activities(mut db, now_sec - (days * 86_400), limit)?
+    if acts.is_empty() {
+        println_out("No Strava activities in the last $days days. Run `ada strava sync` first.")
+        return 0
+    }
+    println_out("Strava activities (last $days days — ${acts.len()} shown):")
+    for a in acts {
+        let day = ada.auto.clip_utf8(a.start_date_local, 10)
+        let mi = fmt_tenths(meters_to_miles(a.distance_m))
+        let ft = meters_to_feet(a.elevation_m)
+        let dur = format_duration_hm(a.moving_sec)
+        let pwr = if a.avg_watts > 0.0 { " ${a.avg_watts.to_i64()}W" } else { "" }
+        let hr = if a.avg_hr > 0.0 { " ${a.avg_hr.to_i64()}bpm" } else { "" }
+        println_out("  $day  ${pad_r(a.sport_type, 16)} ${pad_r("${mi} mi", 9)} ${pad_r("${ft} ft", 9)} ${pad_r(dur, 8)} ${a.name}$pwr$hr")
+    }
+    0
+}
+
+priv fn cmd_strava_stats(
+    cfg: ada.auto.AppConfig,
+    args: Vec<str>,
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ada.auto.AdaError } {
+    let days: i64 = 30
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--days" && i + 1 < args.len() {
+            let parsed: Option<i64> = try std.num.parse_i64(args[i + 1])
+            if parsed is .Some(d) && d > 0 { days = d }
+            i += 2
+            continue
+        }
+        i += 1
+    }
+
+    let db = open_strava_db(cfg.db_path())?
+    defer bsqlite.Database.close(move db)
+    let now_sec: i64 = std.time.wall_ns() / 1_000_000_000
+    let acts = strava_db_list_activities(mut db, now_sec - (days * 86_400), 500)?
+    let gear = strava_db_list_gear(mut db)?
+
+    let total_sec: i64 = 0
+    let total_m: f64 = 0.0
+    let total_elev: f64 = 0.0
+    let sport_order: Vec<str> = []
+    let sport_counts: Map<str, i64> = Map.new()
+    let sport_miles: Map<str, f64> = Map.new()
+
+    for a in acts {
+        total_sec += a.moving_sec
+        total_m += a.distance_m
+        total_elev += a.elevation_m
+        let sp = if a.sport_type.is_empty() { "Other" } else { a.sport_type.clone() }
+        if sport_counts.contains_str(sp) {
+            let c = sport_counts.get(sp) catch { std.NotFound => 0 }
+            let d = sport_miles.get(sp) catch { std.NotFound => 0.0 }
+            sport_counts.insert(sp.clone(), c + 1)
+            sport_miles.insert(sp.clone(), d + meters_to_miles(a.distance_m))
+        } else {
+            sport_order.push(sp.clone())
+            sport_counts.insert(sp.clone(), 1)
+            sport_miles.insert(sp.clone(), meters_to_miles(a.distance_m))
+        }
+    }
+
+    println_out("Strava Summary (last $days days):")
+    println_out("  Activities: ${acts.len()}")
+    println_out("  Time:       ${format_duration_hm(total_sec)}")
+    println_out("  Distance:   ${fmt_tenths(meters_to_miles(total_m))} mi")
+    println_out("  Elevation:  ${meters_to_feet(total_elev)} ft")
+    if !sport_order.is_empty() {
+        println_out("\nBy sport:")
+        for sp in sport_order {
+            let c = sport_counts.get(sp) catch { std.NotFound => 0 }
+            let mi = sport_miles.get(sp) catch { std.NotFound => 0.0 }
+            println_out("  - ${pad_r(sp, 18)} ${pad_r("$c", 4)} (${fmt_tenths(mi)} mi)")
+        }
+    }
+    if !gear.is_empty() {
+        println_out("\nBikes & Gear (lifetime mileage):")
+        for g in gear {
+            let prim = if g.is_primary { " [primary]" } else { "" }
+            println_out("  - ${pad_r(g.name, 26)} ${fmt_tenths(meters_to_miles(g.distance_m))} mi (${g.gear_type})$prim")
+        }
+    }
+    0
+}
+
+priv fn cmd_strava_gear(cfg: ada.auto.AppConfig) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { ada.auto.AdaError } {
+    let db = open_strava_db(cfg.db_path())?
+    defer bsqlite.Database.close(move db)
+    let gear = strava_db_list_gear(mut db)?
+    if gear.is_empty() {
+        println_out("No Strava gear synced yet. Run `ada strava sync`.")
+        return 0
+    }
+    println_out("Strava Bikes & Gear:")
+    for g in gear {
+        let prim = if g.is_primary { " [primary]" } else { "" }
+        println_out("  - ${pad_r(g.name, 28)} ${fmt_tenths(meters_to_miles(g.distance_m))} mi  (${g.gear_type}, id=${g.gear_id})$prim")
+    }
+    0
+}
+
+priv fn cmd_strava_sync_timer() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { ada.auto.AdaError } {
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    let sdir = std.path.join(home, ".config/systemd/user")
+    std.sys.Fs.make_dir_all(sdir) catch {
+        _ => fail .Io { message: "failed creating $sdir" }
+    }
+    let ada_bin = std.path.join(home, ".local/bin/ada")
+    let svc_path = std.path.join(sdir, "ada-strava-sync.service")
+    let tmr_path = std.path.join(sdir, "ada-strava-sync.timer")
+
+    let svc = """
+# Managed by Ada — do not edit manually.
+[Unit]
+Description=Ada Strava activity sync (read-only)
+
+[Service]
+Type=oneshot
+ExecStart=$ada_bin strava sync --days 30
+Environment=PATH=$home/.local/bin:/usr/local/bin:/usr/bin:/bin
+"""
+    let tmr = """
+# Managed by Ada — do not edit manually.
+[Unit]
+Description=Sync Strava activities into Ada every 6 hours
+
+[Timer]
+OnCalendar=*-*-* 00/6:15:00
+RandomizedDelaySec=120
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+"""
+    std.sys.write_text(svc_path, svc) catch {
+        _ => fail .Io { message: "failed writing $svc_path" }
+    }
+    std.sys.write_text(tmr_path, tmr) catch {
+        _ => fail .Io { message: "failed writing $tmr_path" }
+    }
+
+    if ada.auto.find_in_path("systemctl") is .Some(sc) {
+        let r1 = std.sys.command(sc)
+        std.sys.arg(mut r1, "--user")
+        std.sys.arg(mut r1, "daemon-reload")
+        let _ = try std.sys.Process.run_status(r1)
+
+        let r2 = std.sys.command(sc)
+        std.sys.arg(mut r2, "--user")
+        std.sys.arg(mut r2, "enable")
+        std.sys.arg(mut r2, "--now")
+        std.sys.arg(mut r2, "ada-strava-sync.timer")
+        let _ = try std.sys.Process.run_status(r2)
+    }
+    println_out("Enabled ada-strava-sync.timer (runs every 6 hours: `ada strava sync --days 30`).")
+    0
+}

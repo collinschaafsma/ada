@@ -6,6 +6,7 @@ Ada is a native, local-first personal assistant written in **[Blood](https://blo
 - Pulls **AI Research & Engineering** developments outside X via a native multi-source fetcher (Hugging Face Daily Papers & Trending Models APIs, OpenAI/DeepMind/Google Research/Hugging Face/Anthropic blogs, Simon Willison/Raschka/Interconnects/Latent Space/Import AI/Lil'Log, HN AI stories >100 pts, and keyword-filtered arXiv)
 - Connects to **Gmail / IMAP** (App Password) and **Google Workspace OAuth2** (`gmail_api` + **Google Calendar**) to scan, analyze, and silently archive inbox noise every 3 hours, surface open loops & recurring subscriptions, and send weekday morning meeting prep briefs (`ada cal today` / `ada cal prep`)
 - Connects to **Monarch Money** via its official read-only MCP server (`scope=mcp:read` OAuth2 PKCE + local `Get*`/`List*` allowlist) for weekly personal finance & recurring-bills briefs (`ada finance`)
+- Connects to **Strava API v3** (read-only OAuth2 `read,activity:read_all,profile:read_all`) to sync bike rides, Zwift sessions, hikes, and gear mileage into SQLite (`ada strava`) and feed the Sunday Weekly Agency Mirror
 - Tracks **personal agency** locally in SQLite: voice/CLI captures (`ada cap`), goals (`ada goals`), workouts (`ada workout`), active learning queue & 3x/week deep dives (`ada learn`), and Sunday Weekly Agency Mirror (`ada review`)
 - Persists state, deduplication, sender rules, and audit logs in pure-Blood SQLite (`bsqlite`)
 - Orchestrates headless `agy -p` (plus `claude` / `codex`) and manages `systemd --user` timers
@@ -47,6 +48,13 @@ Ada is a native, local-first personal assistant written in **[Blood](https://blo
 │   ├── monarch_auth.blood     # OAuth2 PKCE dynamic registration (`scope=mcp:read`) + auto-refresh
 │   ├── monarch_mcp.blood      # Streamable HTTP MCP client + strict read-only tool allowlist
 │   ├── cli.blood              # `ada finance <auth|status|tools|call|snapshot>`
+│   └── tests.blood
+├── strava/                    # Read-only Strava API v3 subsystem (`ada strava ...`)
+│   ├── models.blood
+│   ├── auth.blood             # Read-only OAuth2 + rotating refresh-token persistence
+│   ├── api.blood              # Activities & athlete gear API v3 client + JSON parsers
+│   ├── db.blood               # SQLite tables (`strava_activities`, `strava_gear`) + review feed
+│   ├── cli.blood              # `ada strava <auth|status|sync|list|stats|gear|sync-timer>`
 │   └── tests.blood
 ├── life/                      # Personal agency subsystem (`cap`, `goals`, `workout`, `learn`, `review`)
 │   ├── models.blood

@@ -1,0 +1,323 @@
+namespace ada.strava
+
+pub fn open_strava_db(db_path: str) -> bsqlite.Database needs { std.sys.Fs } fails { ada.auto.AdaError } {
+    let db = ada.auto.open_db(db_path)?
+    init_strava_schema(mut db) catch {
+        e => {
+            bsqlite.Database.close(move db)
+            fail e
+        }
+    }
+    db
+}
+
+priv fn init_strava_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { ada.auto.AdaError } {
+    let stmts: Vec<str> = [
+        """
+CREATE TABLE IF NOT EXISTS strava_activities (
+    strava_id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL DEFAULT '',
+    sport_type TEXT NOT NULL DEFAULT '',
+    start_date_local TEXT NOT NULL DEFAULT '',
+    start_epoch INTEGER NOT NULL DEFAULT 0,
+    moving_sec INTEGER NOT NULL DEFAULT 0,
+    elapsed_sec INTEGER NOT NULL DEFAULT 0,
+    distance_m REAL NOT NULL DEFAULT 0,
+    elevation_m REAL NOT NULL DEFAULT 0,
+    avg_hr REAL NOT NULL DEFAULT 0,
+    max_hr REAL NOT NULL DEFAULT 0,
+    avg_watts REAL NOT NULL DEFAULT 0,
+    weighted_watts REAL NOT NULL DEFAULT 0,
+    kilojoules REAL NOT NULL DEFAULT 0,
+    gear_id TEXT NOT NULL DEFAULT '',
+    trainer INTEGER NOT NULL DEFAULT 0,
+    synced_at TEXT NOT NULL
+)
+""",
+        "CREATE INDEX IF NOT EXISTS idx_strava_start_epoch ON strava_activities(start_epoch DESC)",
+        """
+CREATE TABLE IF NOT EXISTS strava_gear (
+    gear_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL DEFAULT '',
+    gear_type TEXT NOT NULL DEFAULT 'bike',
+    distance_m REAL NOT NULL DEFAULT 0,
+    is_primary INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+)
+""",
+    ]
+    for sql in stmts {
+        let _ = db.exec(sql) catch {
+            _ => fail .Db { message: "failed initializing Strava SQLite schema" }
+        }
+    }
+}
+
+priv fn col_str(rs: bsqlite.RowSet, row: u64, col: u64) -> str {
+    if rs.cell(row, col) is .Some(v) { return v.as_str() ?? "" }
+    ""
+}
+
+priv fn col_i64(rs: bsqlite.RowSet, row: u64, col: u64) -> i64 {
+    if rs.cell(row, col) is .Some(v) { return v.as_i64() ?? 0 }
+    0
+}
+
+priv fn col_f64(rs: bsqlite.RowSet, row: u64, col: u64) -> f64 {
+    if rs.cell(row, col) is .Some(v) {
+        if v.as_f64() is .Some(f) { return f }
+        if v.as_i64() is .Some(i) { return i.to_f64() }
+    }
+    0.0
+}
+
+pub fn strava_db_upsert_activities(
+    mut db: bsqlite.Database,
+    acts: Vec<StravaActivity>,
+) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { ada.auto.AdaError } {
+    if acts.is_empty() { return 0 }
+    let now = ada.auto.utc_now_iso()
+    let count: u64 = 0
+    for a in acts {
+        let tr: i64 = if a.trainer { 1 } else { 0 }
+        let params: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.Int(a.strava_id),
+            bsqlite.OwnedVal.text(a.name),
+            bsqlite.OwnedVal.text(a.sport_type),
+            bsqlite.OwnedVal.text(a.start_date_local),
+            bsqlite.OwnedVal.Int(a.start_epoch),
+            bsqlite.OwnedVal.Int(a.moving_sec),
+            bsqlite.OwnedVal.Int(a.elapsed_sec),
+            bsqlite.OwnedVal.Real(a.distance_m),
+            bsqlite.OwnedVal.Real(a.elevation_m),
+            bsqlite.OwnedVal.Real(a.avg_hr),
+            bsqlite.OwnedVal.Real(a.max_hr),
+            bsqlite.OwnedVal.Real(a.avg_watts),
+            bsqlite.OwnedVal.Real(a.weighted_watts),
+            bsqlite.OwnedVal.Real(a.kilojoules),
+            bsqlite.OwnedVal.text(a.gear_id),
+            bsqlite.OwnedVal.Int(tr),
+            bsqlite.OwnedVal.text(now),
+        ]
+        let _ = db.exec_params(
+            """
+INSERT INTO strava_activities (
+    strava_id, name, sport_type, start_date_local, start_epoch,
+    moving_sec, elapsed_sec, distance_m, elevation_m,
+    avg_hr, max_hr, avg_watts, weighted_watts, kilojoules,
+    gear_id, trainer, synced_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(strava_id) DO UPDATE SET
+    name = excluded.name,
+    sport_type = excluded.sport_type,
+    start_date_local = excluded.start_date_local,
+    start_epoch = excluded.start_epoch,
+    moving_sec = excluded.moving_sec,
+    elapsed_sec = excluded.elapsed_sec,
+    distance_m = excluded.distance_m,
+    elevation_m = excluded.elevation_m,
+    avg_hr = excluded.avg_hr,
+    max_hr = excluded.max_hr,
+    avg_watts = excluded.avg_watts,
+    weighted_watts = excluded.weighted_watts,
+    kilojoules = excluded.kilojoules,
+    gear_id = excluded.gear_id,
+    trainer = excluded.trainer,
+    synced_at = excluded.synced_at
+""",
+            params.view_of(),
+        ) catch {
+            _ => fail .Db { message: "failed upserting Strava activity ${a.strava_id}" }
+        }
+        count += 1
+    }
+    count
+}
+
+pub fn strava_db_upsert_gear(
+    mut db: bsqlite.Database,
+    gear: Vec<StravaGear>,
+) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { ada.auto.AdaError } {
+    if gear.is_empty() { return 0 }
+    let now = ada.auto.utc_now_iso()
+    let count: u64 = 0
+    for g in gear {
+        let prim: i64 = if g.is_primary { 1 } else { 0 }
+        let params: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(g.gear_id),
+            bsqlite.OwnedVal.text(g.name),
+            bsqlite.OwnedVal.text(g.gear_type),
+            bsqlite.OwnedVal.Real(g.distance_m),
+            bsqlite.OwnedVal.Int(prim),
+            bsqlite.OwnedVal.text(now),
+        ]
+        let _ = db.exec_params(
+            """
+INSERT INTO strava_gear (gear_id, name, gear_type, distance_m, is_primary, updated_at)
+VALUES (?, ?, ?, ?, ?, ?)
+ON CONFLICT(gear_id) DO UPDATE SET
+    name = excluded.name,
+    gear_type = excluded.gear_type,
+    distance_m = excluded.distance_m,
+    is_primary = excluded.is_primary,
+    updated_at = excluded.updated_at
+""",
+            params.view_of(),
+        ) catch {
+            _ => fail .Db { message: "failed upserting Strava gear ${g.gear_id}" }
+        }
+        count += 1
+    }
+    count
+}
+
+pub fn strava_db_list_activities(
+    mut db: bsqlite.Database,
+    since_epoch: i64,
+    limit: u64,
+) -> Vec<StravaActivity> needs { std.sys.Fs } fails { ada.auto.AdaError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(since_epoch),
+        bsqlite.OwnedVal.Int(limit.to_i64()),
+    ]
+    let rs = db.query_params(
+        """
+SELECT strava_id, name, sport_type, start_date_local, start_epoch,
+       moving_sec, elapsed_sec, distance_m, elevation_m,
+       avg_hr, max_hr, avg_watts, weighted_watts, kilojoules,
+       gear_id, trainer
+FROM strava_activities
+WHERE start_epoch >= ?
+ORDER BY start_epoch DESC
+LIMIT ?
+""",
+        params.view_of(),
+    ) catch {
+        _ => fail .Db { message: "failed querying Strava activities" }
+    }
+    let out: Vec<StravaActivity> = []
+    for i in 0..rs.len() {
+        out.push(StravaActivity {
+            strava_id: col_i64(rs, i, 0)
+            name: col_str(rs, i, 1)
+            sport_type: col_str(rs, i, 2)
+            start_date_local: col_str(rs, i, 3)
+            start_epoch: col_i64(rs, i, 4)
+            moving_sec: col_i64(rs, i, 5)
+            elapsed_sec: col_i64(rs, i, 6)
+            distance_m: col_f64(rs, i, 7)
+            elevation_m: col_f64(rs, i, 8)
+            avg_hr: col_f64(rs, i, 9)
+            max_hr: col_f64(rs, i, 10)
+            avg_watts: col_f64(rs, i, 11)
+            weighted_watts: col_f64(rs, i, 12)
+            kilojoules: col_f64(rs, i, 13)
+            gear_id: col_str(rs, i, 14)
+            trainer: col_i64(rs, i, 15) != 0
+        })
+    }
+    out
+}
+
+pub fn strava_db_list_gear(
+    mut db: bsqlite.Database,
+) -> Vec<StravaGear> needs { std.sys.Fs } fails { ada.auto.AdaError } {
+    let rs = db.query("SELECT gear_id, name, gear_type, distance_m, is_primary FROM strava_gear ORDER BY distance_m DESC") catch {
+        _ => fail .Db { message: "failed querying Strava gear" }
+    }
+    let out: Vec<StravaGear> = []
+    for i in 0..rs.len() {
+        out.push(StravaGear {
+            gear_id: col_str(rs, i, 0)
+            name: col_str(rs, i, 1)
+            gear_type: col_str(rs, i, 2)
+            distance_m: col_f64(rs, i, 3)
+            is_primary: col_i64(rs, i, 4) != 0
+        })
+    }
+    out
+}
+
+pub fn strava_db_count(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { ada.auto.AdaError } {
+    let rs = db.query("SELECT COUNT(*) FROM strava_activities") catch {
+        _ => fail .Db { message: "failed counting Strava activities" }
+    }
+    if rs.len() > 0 { col_i64(rs, 0, 0) } else { 0 }
+}
+
+pub fn fmt_tenths(v: f64) -> str {
+    let scaled: i64 = ((v * 10.0) + 0.5).to_i64()
+    let whole = scaled / 10
+    let frac = scaled % 10
+    let frac_pos = if frac < 0 { -frac } else { frac }
+    "$whole.$frac_pos"
+}
+
+pub fn meters_to_miles(m: f64) -> f64 {
+    m / 1609.344
+}
+
+pub fn meters_to_feet(m: f64) -> i64 {
+    ((m * 3.28084) + 0.5).to_i64()
+}
+
+pub fn format_duration_hm(sec: i64) -> str {
+    let mins = sec / 60
+    let h = mins / 60
+    let m = mins % 60
+    if h > 0 { "${h}h ${m}m" } else { "${m}m" }
+}
+
+/// Format a Markdown section of synced Strava activities for `ada review` (Weekly Agency Mirror).
+pub fn format_strava_review_section(
+    cfg: ada.auto.AppConfig,
+    days: u64,
+) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let db = open_strava_db(cfg.db_path()) catch { _ => return "" }
+    defer bsqlite.Database.close(move db)
+
+    let total_all = strava_db_count(mut db) catch { _ => 0 }
+    if total_all == 0 { return "" }
+
+    let now_sec: i64 = std.time.wall_ns() / 1_000_000_000
+    let since = now_sec - (days.to_i64() * 86_400)
+    let acts = strava_db_list_activities(mut db, since, 50) catch { _ => [] }
+    let gear = strava_db_list_gear(mut db) catch { _ => [] }
+
+    let gear_map: Map<str, str> = Map.new()
+    for g in gear {
+        gear_map.insert(g.gear_id.clone(), g.name.clone())
+    }
+
+    let total_sec: i64 = 0
+    let total_m: f64 = 0.0
+    let total_elev_m: f64 = 0.0
+    for a in acts {
+        total_sec += a.moving_sec
+        total_m += a.distance_m
+        total_elev_m += a.elevation_m
+    }
+
+    let b = std.text.Builder.new()
+    b.push_str("\n## Strava Activities (${acts.len()} sessions, ${format_duration_hm(total_sec)}, ${fmt_tenths(meters_to_miles(total_m))} mi, ${meters_to_feet(total_elev_m)} ft climbing)\n")
+    if acts.is_empty() {
+        b.push_str("- (No Strava activities recorded in the last $days days)\n")
+    } else {
+        for a in acts {
+            let day = ada.auto.clip_utf8(a.start_date_local, 10)
+            let mi = fmt_tenths(meters_to_miles(a.distance_m))
+            let ft = meters_to_feet(a.elevation_m)
+            let dur = format_duration_hm(a.moving_sec)
+            let extra_parts: Vec<str> = []
+            if a.avg_watts > 0.0 { extra_parts.push("${a.avg_watts.to_i64()}W") }
+            if a.avg_hr > 0.0 { extra_parts.push("${a.avg_hr.to_i64()} bpm") }
+            if !a.gear_id.is_empty() {
+                let gname = gear_map.get(a.gear_id) catch { std.NotFound => "" }
+                if !gname.is_empty() { extra_parts.push(gname.clone()) }
+            }
+            let extra = if extra_parts.is_empty() { "" } else { " [${std.text.join(extra_parts, ", ")}]" }
+            b.push_str("- $day [${a.sport_type}] ${a.name}: ${mi} mi, ${ft} ft, ${dur}$extra\n")
+        }
+    }
+    b.to_str()
+}

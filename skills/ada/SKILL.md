@@ -9,9 +9,10 @@ description: >-
   capture quick thoughts/errands/workouts ("capture ...", "brain dump", "jot this down",
   "remind me to ...", "log a ride/workout", "new goal for this week", "show my goals",
   "weekly review"), review personal finances/recurring bills/spending via Monarch Money
-  ("check my finances", "recurring bills", "where did I overspend", "finance brief"), add
-  or study items in the learning queue ("add to learning queue", "deep dive"), or add new
-  modules/jobs to Ada.
+  ("check my finances", "recurring bills", "where did I overspend", "finance brief"), check
+  or sync Strava rides/hikes/training stats ("sync strava", "my recent rides", "how many
+  miles did I ride", "bike mileage"), add or study items in the learning queue ("add to
+  learning queue", "deep dive"), or add new modules/jobs to Ada.
 ---
 
 # Ada — Personal Assistant Runbook
@@ -164,7 +165,20 @@ ada finance call GetSpendingByCategory '{"intent":"spending_analysis","start_dat
 ada auto run personal-finance-brief --dry-run --print -v # preview weekly finance & recurring bills brief
 ```
 
-### 5. Timers, Status & Logs
+### 5. Strava Cycling, Hikes & Gear (Read-Only API v3)
+Strictly read-only (`read,activity:read_all,profile:read_all`; credentials in `~/.config/ada/.env`, rotating tokens `chmod 600` in `~/.local/share/ada/tokens/strava.json`):
+```bash
+ada strava auth                        # one-time SSH-friendly OAuth2 login
+ada strava status                      # athlete info, token expiry, synced counts
+ada strava sync --days 180 -v          # sync activities & bikes/gear into ada.db
+ada strava list --days 30              # recent rides/hikes with miles, ft, W, bpm
+ada strava stats --days 30             # volume, elevation, sport breakdown & bike mileage
+ada strava gear                        # bikes/shoes & lifetime mileage
+ada strava sync-timer                  # install/enable 6-hour systemd --user sync timer
+```
+Synced Strava activities automatically appear in `ada review` and the Sunday Weekly Agency Mirror.
+
+### 6. Timers, Status & Logs
 ```bash
 ada auto list
 ada auto status

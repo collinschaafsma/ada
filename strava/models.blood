@@ -1,0 +1,38 @@
+namespace ada.strava
+
+@derive(std.Json)
+pub struct StravaTokenStore {
+    pub access_token: str = ""
+    pub refresh_token: str = ""
+    pub expires_at: i64 = 0
+    pub athlete_id: i64 = 0
+    pub athlete_name: str = ""
+    pub scope: str = ""
+}
+
+pub struct StravaActivity {
+    pub strava_id: i64
+    pub name: str = ""
+    pub sport_type: str = ""
+    pub start_date_local: str = ""
+    pub start_epoch: i64 = 0
+    pub moving_sec: i64 = 0
+    pub elapsed_sec: i64 = 0
+    pub distance_m: f64 = 0.0
+    pub elevation_m: f64 = 0.0
+    pub avg_hr: f64 = 0.0
+    pub max_hr: f64 = 0.0
+    pub avg_watts: f64 = 0.0
+    pub weighted_watts: f64 = 0.0
+    pub kilojoules: f64 = 0.0
+    pub gear_id: str = ""
+    pub trainer: bool = false
+}
+
+pub struct StravaGear {
+    pub gear_id: str
+    pub name: str = ""
+    pub gear_type: str = ""
+    pub distance_m: f64 = 0.0
+    pub is_primary: bool = false
+}

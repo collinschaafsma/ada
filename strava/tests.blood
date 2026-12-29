@@ -1,0 +1,56 @@
+namespace ada.strava
+
+test "Strava read-only OAuth URL, activity/gear JSON parsing, and SQLite upsert" {
+    provide { std.sys.Host } {
+        let url = build_strava_auth_url("12345", "http://localhost:8765/callback")
+        assert url.contains("client_id=12345")
+        assert url.contains("scope=read%2Cactivity%3Aread_all%2Cprofile%3Aread_all")
+        assert !url.contains("write")
+
+        let acts_json = r#"[
+            {
+                "id": 99887766,
+                "name": "Morning Zwift Zone 2",
+                "sport_type": "VirtualRide",
+                "start_date": "2026-12-28T15:00:00Z",
+                "start_date_local": "2026-12-28T08:00:00Z",
+                "moving_time": 3600,
+                "elapsed_time": 3660,
+                "distance": 32186.88,
+                "total_elevation_gain": 304.8,
+                "average_heartrate": 142.5,
+                "max_heartrate": 161.0,
+                "average_watts": 215.0,
+                "weighted_average_watts": 222.0,
+                "kilojoules": 774.0,
+                "gear_id": "b1001",
+                "trainer": true
+            }
+        ]"#
+        let acts = parse_strava_activities_json(acts_json)
+        assert acts.len() == 1
+        assert acts[0].strava_id == 99887766
+        assert acts[0].sport_type == "VirtualRide"
+        assert acts[0].trainer
+        assert fmt_tenths(meters_to_miles(acts[0].distance_m)) == "20.0"
+        assert meters_to_feet(acts[0].elevation_m) == 1000
+
+        let ath_json = r#"{"id":42,"bikes":[{"id":"b1001","name":"Gravel Rig","primary":true,"distance":1609344.0}],"shoes":[]}"#
+        let gear = parse_strava_gear_json(ath_json)
+        assert gear.len() == 1
+        assert gear[0].gear_id == "b1001"
+        assert gear[0].is_primary
+
+        let tmp = std.r#test.TempDir.with_prefix("ada-strava")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = open_strava_db(std.path.join(tmp.path(), "ada.db"))?
+        defer bsqlite.Database.close(move db)
+
+        assert strava_db_upsert_gear(mut db, gear.clone())? == 1
+        assert strava_db_upsert_activities(mut db, acts.clone())? == 1
+        assert strava_db_count(mut db)? == 1
+        let loaded = strava_db_list_activities(mut db, 0, 10)?
+        assert loaded.len() == 1
+        assert loaded[0].name == "Morning Zwift Zone 2"
+    }
+}
