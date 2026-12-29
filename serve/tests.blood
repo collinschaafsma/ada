@@ -1,0 +1,47 @@
+namespace ada.serve
+
+test "Ada HTTP API routes, safe digest validation, and in-memory POST/GET roundtrip" {
+    provide { std.sys.Host } {
+        assert is_safe_segment("x-ai-digest")
+        assert is_safe_segment("2026-12-29_080000.md")
+        assert !is_safe_segment("../etc/passwd")
+        assert !is_safe_segment("a/b")
+        assert !is_safe_segment("")
+        assert query_param("job=x-ai-digest&file=2026-12-29.md", "job") == "x-ai-digest"
+        assert query_param("job=x-ai-digest&file=2026-12-29.md", "file") == "2026-12-29.md"
+
+        let tmp = std.r#test.TempDir.with_prefix("ada-serve")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cfg = ada.auto.load_app_config(
+            .Some(std.path.join(tmp.path(), "cfg")),
+            .Some(std.path.join(tmp.path(), "data")),
+        )?
+        let web_dir = std.path.join(tmp.path(), "web")
+        std.sys.Fs.make_dir_all(web_dir)?
+        std.sys.write_text(std.path.join(web_dir, "index.html"), "<html>ada</html>")?
+
+        let ddir = std.path.join(cfg.digests_dir(), "x-ai-digest")
+        std.sys.Fs.make_dir_all(ddir)?
+        std.sys.write_text(std.path.join(ddir, "2026-12-29_080000.md"), "# Morning Brief\n\n- Big AI launch today.")?
+
+        provide { AdaWebApp(cfg, web_dir) } {
+            let health = http.call(.Get, "/api/health")
+            assert health.status == 200u16
+
+            let created = http.call(.Post, "/api/captures", "", "{\"text\":\"Order brake pads\",\"kind\":\"errand\"}")
+            assert created.status == 200u16
+
+            let ov = http.call(.Get, "/api/overview")
+            assert ov.status == 200u16
+
+            let dig = http.call(.Get, "/api/digest?job=x-ai-digest&file=2026-12-29_080000.md")
+            assert dig.status == 200u16
+
+            let bad = http.call(.Get, "/api/digest?job=..&file=secret.md")
+            assert bad.status == 404u16
+
+            let idx = http.call(.Get, "/")
+            assert idx.status == 200u16
+        }
+    }
+}

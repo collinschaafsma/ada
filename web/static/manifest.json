@@ -1,0 +1,17 @@
+{
+  "name": "Ada — Personal Assistant",
+  "short_name": "Ada",
+  "description": "Local-first personal assistant built in pure Blood",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0b0d12",
+  "theme_color": "#0b0d12",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

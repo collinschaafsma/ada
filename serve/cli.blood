@@ -1,0 +1,140 @@
+namespace ada.serve
+
+const DEFAULT_WEB_PORT: u16 = 8910u16
+
+priv fn println_out(s: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$s\n").view_of())
+}
+
+priv fn default_web_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    let installed = std.path.join(home, ".local/share/ada/web")
+    if std.sys.Fs.exists(std.path.join(installed, "index.html")) ?? false {
+        return installed
+    }
+    let dev = std.path.join(home, "Projects/ada/web/dist")
+    if std.sys.Fs.exists(std.path.join(dev, "index.html")) ?? false {
+        return dev
+    }
+    installed
+}
+
+priv fn print_serve_usage() needs { std.sys.Stdio } {
+    println_out("""
+Usage: ada serve [options]
+       ada serve install-service [--port 8910] [--web-dir DIR]
+
+Options:
+  --port PORT       Loopback port to bind on 127.0.0.1 (default: 8910)
+  --web-dir DIR     Directory containing built PWA assets (index.html, assets/ada-app.wasm)
+
+Examples:
+  ada serve --port 8910
+  ada serve install-service --port 8910
+  tailscale serve --bg http://127.0.0.1:8910
+""")
+}
+
+pub fn dispatch_serve_cli(
+    cfg: ada.auto.AppConfig,
+    args: Vec<str>,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { ada.auto.AdaError } {
+    if !args.is_empty() && (args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
+        print_serve_usage()
+        return 0
+    }
+    let install_svc: bool = !args.is_empty() && args[0] == "install-service"
+    let start_i: u64 = if install_svc { 1 } else { 0 }
+
+    let port: u16 = DEFAULT_WEB_PORT
+    let web_dir = default_web_dir()
+    let i = start_i
+    while i < args.len() {
+        let a = args[i]
+        if a == "--port" && i + 1 < args.len() {
+            let parsed: Option<u64> = try std.num.parse_u64(args[i + 1])
+            if parsed is .Some(p) && p > 0 && p < 65536 {
+                port = p.to_u16()
+            }
+            i += 2
+            continue
+        }
+        if a == "--web-dir" && i + 1 < args.len() {
+            web_dir = ada.auto.expand_tilde(args[i + 1])
+            i += 2
+            continue
+        }
+        i += 1
+    }
+
+    if install_svc {
+        return install_web_systemd_service(port, web_dir)?
+    }
+
+    let listener = http.listen_on(http.LOOPBACK, port) catch {
+        _ => fail .Runtime { message: "failed binding HTTP server on 127.0.0.1:$port" }
+    }
+    defer std.sys.Fs.close_quiet(move listener)
+    println_out("Ada PWA server listening on http://127.0.0.1:$port (web_dir=$web_dir)")
+    provide { AdaWebApp(cfg, web_dir) } {
+        http.serve_on(listener, http.ServeOptions { addr: http.LOOPBACK, max_conns: 64 }, { _ => .Continue }) catch {
+            _ => fail .Runtime { message: "HTTP server exited with error" }
+        }
+    }
+    0
+}
+
+priv fn install_web_systemd_service(
+    port: u16,
+    web_dir: str,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { ada.auto.AdaError } {
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    let sdir = std.path.join(home, ".config/systemd/user")
+    std.sys.Fs.make_dir_all(sdir) catch {
+        _ => fail .Io { message: "failed creating $sdir" }
+    }
+    let ada_bin = std.path.join(home, ".local/bin/ada")
+    let svc_path = std.path.join(sdir, "ada-web.service")
+    let svc = """
+# Managed by Ada — do not edit manually.
+[Unit]
+Description=Ada Personal PWA Web Server (127.0.0.1:$port)
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=$ada_bin serve --port $port --web-dir $web_dir
+Restart=on-failure
+RestartSec=3
+Environment=PATH=$home/.local/bin:/usr/local/bin:/usr/bin:/bin
+
+[Install]
+WantedBy=default.target
+"""
+    std.sys.write_text(svc_path, svc) catch {
+        _ => fail .Io { message: "failed writing $svc_path" }
+    }
+    if ada.auto.find_in_path("systemctl") is .Some(sc) {
+        let r1 = std.sys.command(sc)
+        std.sys.arg(mut r1, "--user")
+        std.sys.arg(mut r1, "daemon-reload")
+        let _ = try std.sys.Process.run_status(r1)
+
+        let r2 = std.sys.command(sc)
+        std.sys.arg(mut r2, "--user")
+        std.sys.arg(mut r2, "enable")
+        std.sys.arg(mut r2, "--now")
+        std.sys.arg(mut r2, "ada-web.service")
+        let _ = try std.sys.Process.run_status(r2)
+
+        let r3 = std.sys.command(sc)
+        std.sys.arg(mut r3, "--user")
+        std.sys.arg(mut r3, "restart")
+        std.sys.arg(mut r3, "ada-web.service")
+        let _ = try std.sys.Process.run_status(r3)
+    }
+    println_out("Enabled and started ada-web.service on http://127.0.0.1:$port (web_dir=$web_dir).")
+    println_out("Expose privately to your Tailnet over HTTPS with:")
+    println_out("  tailscale serve --bg http://127.0.0.1:$port")
+    0
+}

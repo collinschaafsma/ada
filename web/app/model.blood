@@ -1,0 +1,221 @@
+namespace ada_web
+
+@derive(Copy, Eq, Show)
+pub enum Tab {
+    Today
+    Briefs
+    Tasks
+    Fitness
+    Mail
+}
+
+pub fn tab_path(t: Tab) -> str {
+    match t {
+        .Today => "/"
+        .Briefs => "/briefs"
+        .Tasks => "/tasks"
+        .Fitness => "/fitness"
+        .Mail => "/mail"
+    }
+}
+
+pub fn tab_title(t: Tab) -> str {
+    match t {
+        .Today => "Ada · Today"
+        .Briefs => "Ada · Briefs"
+        .Tasks => "Ada · Tasks & Goals"
+        .Fitness => "Ada · Fitness"
+        .Mail => "Ada · Mail"
+    }
+}
+
+pub fn tab_from_path(raw: str) -> Tab {
+    let p = raw.trim()
+    if p.starts_with("/briefs") { return .Briefs }
+    if p.starts_with("/tasks") { return .Tasks }
+    if p.starts_with("/fitness") { return .Fitness }
+    if p.starts_with("/mail") { return .Mail }
+    .Today
+}
+
+@derive(Copy, Eq, Show)
+pub enum CapFilter {
+    All
+    Bfs
+    Errand
+    Health
+    Learn
+}
+
+pub fn filter_matches(f: CapFilter, kind: str) -> bool {
+    match f {
+        .All => true
+        .Bfs => kind == "bfs"
+        .Errand => kind == "errand"
+        .Health => kind == "health"
+        .Learn => kind == "learn"
+    }
+}
+
+@derive(std.Json)
+pub struct CaptureRow {
+    pub id: i64 = 0
+    pub text: str = ""
+    pub kind: str = "note"
+    pub created_at: str = ""
+}
+
+@derive(std.Json)
+pub struct GoalRow {
+    pub id: i64 = 0
+    pub title: str = ""
+    pub area: str = "company"
+    pub target: str = ""
+}
+
+@derive(std.Json)
+pub struct LearnRow {
+    pub id: i64 = 0
+    pub title: str = ""
+    pub url: str = ""
+    pub topic: str = ""
+}
+
+@derive(std.Json)
+pub struct MeetingRow {
+    pub summary: str = ""
+    pub start_time: str = ""
+    pub end_time: str = ""
+    pub meeting_link: str = ""
+    pub attendees: str = ""
+}
+
+@derive(std.Json)
+pub struct StravaActRow {
+    pub id: i64 = 0
+    pub date: str = ""
+    pub sport: str = ""
+    pub name: str = ""
+    pub miles: str = "0.0"
+    pub feet: i64 = 0
+    pub time: str = "0m"
+    pub watts: i64 = 0
+    pub hr: i64 = 0
+    pub gear: str = ""
+}
+
+@derive(std.Json)
+pub struct StravaGearRow {
+    pub name: str = ""
+    pub gear_type: str = "bike"
+    pub miles: str = "0.0"
+    pub primary: bool = false
+}
+
+@derive(std.Json)
+pub struct StravaSummary {
+    pub days7_count: i64 = 0
+    pub days7_miles: str = "0.0"
+    pub days7_feet: i64 = 0
+    pub days7_time: str = "0m"
+    pub days30_count: i64 = 0
+    pub days30_miles: str = "0.0"
+    pub days30_feet: i64 = 0
+    pub days30_time: str = "0m"
+    pub activities: Vec<StravaActRow> = []
+    pub gear: Vec<StravaGearRow> = []
+}
+
+@derive(std.Json)
+pub struct DigestRow {
+    pub job_id: str = ""
+    pub job_name: str = ""
+    pub file: str = ""
+    pub date: str = ""
+    pub preview: str = ""
+}
+
+@derive(std.Json)
+pub struct MailLogRow {
+    pub id: i64 = 0
+    pub account: str = ""
+    pub from: str = ""
+    pub subject: str = ""
+    pub category: str = ""
+    pub acted_at: str = ""
+    pub undone: bool = false
+}
+
+@derive(std.Json)
+pub struct OverviewPayload {
+    pub generated_at: str = ""
+    pub captures: Vec<CaptureRow> = []
+    pub goals: Vec<GoalRow> = []
+    pub learning: Vec<LearnRow> = []
+    pub meetings: Vec<MeetingRow> = []
+    pub strava: StravaSummary = StravaSummary {}
+    pub digests: Vec<DigestRow> = []
+    pub mail_log: Vec<MailLogRow> = []
+}
+
+@derive(std.Json)
+pub struct DigestDetailPayload {
+    pub job_id: str = ""
+    pub file: str = ""
+    pub html: str = ""
+}
+
+@derive(std.Json)
+pub struct ActionResp {
+    pub ok: bool = false
+    pub id: i64 = 0
+    pub message: str = ""
+    pub error: str = ""
+}
+
+pub struct State {
+    pub tab: Tab = .Today
+    pub loading: bool = true
+    pub busy: bool = false
+    pub load_error: str = ""
+    pub notice: str = ""
+    pub data: OverviewPayload = OverviewPayload {}
+
+    // Brief reader state
+    pub open_brief_title: str = ""
+    pub open_brief_date: str = ""
+    pub open_brief_html: str = ""
+    pub brief_loading: bool = false
+    pub brief_filter: str = "all"
+
+    // Filters & drafts
+    pub cap_filter: CapFilter = .All
+    pub draft_cap: str = ""
+    pub draft_cap_kind: str = "auto"
+    pub draft_goal: str = ""
+    pub draft_goal_area: str = "company"
+    pub draft_learn: str = ""
+    pub mail_filter: str = "all"
+
+    // In-flight request IDs
+    pub next_req: u32 = 1u32
+    pub req_overview: u32 = 0u32
+    pub req_digest: u32 = 0u32
+    pub req_action: u32 = 0u32
+}
+
+pub fn State.open(init_str: str) -> State {
+    State {
+        tab: tab_from_path(init_str)
+    }
+}
+
+pub fn parse_overview(body: str) -> Option<OverviewPayload> {
+    let parsed = std.json.decode<OverviewPayload>(body) catch { _ => return .None }
+    .Some(parsed)
+}
+
+pub fn parse_digest_detail(body: str) -> Option<DigestDetailPayload> {
+    let parsed = std.json.decode<DigestDetailPayload>(body) catch { _ => return .None }
+    .Some(parsed)
+}

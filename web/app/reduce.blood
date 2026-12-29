@@ -1,0 +1,291 @@
+namespace ada_web
+
+@derive(Copy, Eq, Show)
+pub enum Msg {
+    GoTab(Tab)
+    Refresh
+    DismissNotice
+    // Quick capture
+    CapInput
+    CapKindPick
+    CapSubmit
+    CapDone(i64)
+    CapFilterSet(CapFilter)
+    // Goals
+    GoalInput
+    GoalAreaPick
+    GoalSubmit
+    GoalDone(i64)
+    // Learning queue
+    LearnInput
+    LearnSubmit
+    LearnDone(i64)
+    // Brief reader
+    OpenBrief(u64)
+    CloseBrief
+    BriefFilterAll
+    BriefFilterAi
+    BriefFilterWork
+    BriefFilterLife
+    // Fitness
+    StravaSync
+    // Mail
+    MailFilterAll
+    MailFilterWork
+    MailFilterPersonal
+    MailUndo(u64)
+}
+
+pub fn init(mut s: State, mut cmds: web.Cmds<Msg>) {
+    cmds.subscribe(1u32, "popstate")
+    cmds.set_title(tab_title(s.tab))
+    fetch_overview(mut s, mut cmds)
+}
+
+priv fn alloc_req(mut s: State) -> u32 {
+    let id = s.next_req
+    s.next_req += 1u32
+    id
+}
+
+priv fn fetch_overview(mut s: State, mut cmds: web.Cmds<Msg>) {
+    s.loading = true
+    s.load_error = ""
+    let rid = alloc_req(mut s)
+    s.req_overview = rid
+    let req = web.FetchReq.new("GET", "/api/overview")
+    cmds.fetch(rid, req)
+}
+
+priv fn post_json(mut s: State, mut cmds: web.Cmds<Msg>, url: str, body: str) {
+    s.busy = true
+    let rid = alloc_req(mut s)
+    s.req_action = rid
+    let req = web.FetchReq.new("POST", url)
+    req.header("Content-Type", "application/json")
+    req.body = body.clone()
+    cmds.fetch(rid, req)
+}
+
+priv fn url_encode_simple(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() * 2)
+    let hex = "0123456789ABCDEF"
+    for b in std.bytes.of_str(s) {
+        let safe = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.'
+        if safe {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte((b >> 4).to_u64()))
+            out.push_byte(hex.byte((b & 15).to_u64()))
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -> bool {
+    match msg {
+        .GoTab(to) => {
+            s.tab = to
+            s.open_brief_html = ""
+            s.open_brief_title = ""
+            cmds.set_title(tab_title(to))
+            cmds.push_state(tab_path(to))
+            cmds.scroll_to_y(0i32)
+            true
+        }
+        .Refresh => {
+            s.notice = ""
+            fetch_overview(mut s, mut cmds)
+            true
+        }
+        .DismissNotice => {
+            s.notice = ""
+            true
+        }
+        .CapInput => {
+            s.draft_cap = ev.value.clone()
+            true
+        }
+        .CapKindPick => {
+            s.draft_cap_kind = ev.value.clone()
+            true
+        }
+        .CapSubmit => {
+            cmds.prevent_default()
+            let txt = s.draft_cap.trim()
+            if txt.is_empty() { return false }
+            let kind = if s.draft_cap_kind.is_empty() { "auto" } else { s.draft_cap_kind.clone() }
+            let body = "{\"text\":${std.json.encode(txt)},\"kind\":${std.json.encode(kind)}}"
+            s.draft_cap = ""
+            s.notice = "Saving capture..."
+            post_json(mut s, mut cmds, "/api/captures", body)
+            true
+        }
+        .CapDone(id) => {
+            s.notice = "Marking #$id done..."
+            post_json(mut s, mut cmds, "/api/captures/done", "{\"id\":$id}")
+            true
+        }
+        .CapFilterSet(f) => {
+            s.cap_filter = f
+            true
+        }
+        .GoalInput => {
+            s.draft_goal = ev.value.clone()
+            true
+        }
+        .GoalAreaPick => {
+            s.draft_goal_area = ev.value.clone()
+            true
+        }
+        .GoalSubmit => {
+            cmds.prevent_default()
+            let title = s.draft_goal.trim()
+            if title.is_empty() { return false }
+            let area = if s.draft_goal_area.is_empty() { "company" } else { s.draft_goal_area.clone() }
+            let body = "{\"title\":${std.json.encode(title)},\"area\":${std.json.encode(area)},\"target\":\"\"}"
+            s.draft_goal = ""
+            s.notice = "Adding goal..."
+            post_json(mut s, mut cmds, "/api/goals", body)
+            true
+        }
+        .GoalDone(id) => {
+            s.notice = "Completing goal #$id..."
+            post_json(mut s, mut cmds, "/api/goals/done", "{\"id\":$id}")
+            true
+        }
+        .LearnInput => {
+            s.draft_learn = ev.value.clone()
+            true
+        }
+        .LearnSubmit => {
+            cmds.prevent_default()
+            let title = s.draft_learn.trim()
+            if title.is_empty() { return false }
+            let body = "{\"title\":${std.json.encode(title)},\"topic\":\"\"}"
+            s.draft_learn = ""
+            s.notice = "Adding to learning queue..."
+            post_json(mut s, mut cmds, "/api/learn", body)
+            true
+        }
+        .LearnDone(id) => {
+            s.notice = "Marking studied..."
+            post_json(mut s, mut cmds, "/api/learn/done", "{\"id\":$id}")
+            true
+        }
+        .OpenBrief(idx) => {
+            if idx >= s.data.digests.len() { return false }
+            let d = s.data.digests[idx]
+            s.tab = .Briefs
+            s.open_brief_title = d.job_name.clone()
+            s.open_brief_date = d.date.clone()
+            s.open_brief_html = ""
+            s.brief_loading = true
+            let rid = alloc_req(mut s)
+            s.req_digest = rid
+            let url = "/api/digest?job=${url_encode_simple(d.job_id)}&file=${url_encode_simple(d.file)}"
+            let req = web.FetchReq.new("GET", url)
+            cmds.fetch(rid, req)
+            cmds.scroll_to_y(0i32)
+            true
+        }
+        .CloseBrief => {
+            s.open_brief_html = ""
+            s.open_brief_title = ""
+            s.brief_loading = false
+            cmds.scroll_to_y(0i32)
+            true
+        }
+        .BriefFilterAll => { s.brief_filter = "all"; true }
+        .BriefFilterAi => { s.brief_filter = "ai"; true }
+        .BriefFilterWork => { s.brief_filter = "work"; true }
+        .BriefFilterLife => { s.brief_filter = "life"; true }
+        .StravaSync => {
+            s.notice = "Syncing Strava rides & bikes..."
+            post_json(mut s, mut cmds, "/api/strava/sync", "{}")
+            true
+        }
+        .MailFilterAll => { s.mail_filter = "all"; true }
+        .MailFilterWork => { s.mail_filter = "work"; true }
+        .MailFilterPersonal => { s.mail_filter = "personal"; true }
+        .MailUndo(idx) => {
+            if idx >= s.data.mail_log.len() { return false }
+            let m = s.data.mail_log[idx]
+            if m.undone { return false }
+            s.notice = "Restoring email to INBOX..."
+            let body = "{\"account\":${std.json.encode(m.account)},\"id\":${m.id}}"
+            post_json(mut s, mut cmds, "/api/mail/undo", body)
+            true
+        }
+    }
+}
+
+pub fn notify(mut s: State, ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> bool {
+    match ev {
+        .FetchOk(id, reply) if id == s.req_overview => {
+            s.loading = false
+            if reply.status != 200u32 {
+                s.load_error = "Server returned HTTP ${reply.status}"
+                return true
+            }
+            if parse_overview(reply.body) is .Some(ov) {
+                s.data = move ov
+                s.load_error = ""
+            } else {
+                s.load_error = "Could not parse Ada overview JSON"
+            }
+            true
+        }
+        .FetchErr(id, why) if id == s.req_overview => {
+            s.loading = false
+            s.load_error = "Connection error: $why"
+            true
+        }
+        .FetchOk(id, reply) if id == s.req_digest => {
+            s.brief_loading = false
+            if reply.status == 200u32 {
+                if parse_digest_detail(reply.body) is .Some(det) {
+                    s.open_brief_html = det.html
+                } else {
+                    s.open_brief_html = "<p>Failed to decode brief.</p>"
+                }
+            } else {
+                s.open_brief_html = "<p>Could not load brief (HTTP ${reply.status}).</p>"
+            }
+            true
+        }
+        .FetchErr(id, why) if id == s.req_digest => {
+            s.brief_loading = false
+            s.open_brief_html = "<p>Network error loading brief: $why</p>"
+            true
+        }
+        .FetchOk(id, reply) if id == s.req_action => {
+            s.busy = false
+            let parsed = std.json.decode<ActionResp>(reply.body) catch { _ => ActionResp {} }
+            if reply.status == 200u32 && parsed.ok {
+                s.notice = if !parsed.message.is_empty() { parsed.message } else { "Saved" }
+                fetch_overview(mut s, mut cmds)
+            } else {
+                s.notice = if !parsed.error.is_empty() { "Error: ${parsed.error}" } else { "Action failed (${reply.status})" }
+            }
+            true
+        }
+        .FetchErr(id, why) if id == s.req_action => {
+            s.busy = false
+            s.notice = "Network error: $why"
+            true
+        }
+        .PopState(target) => {
+            s.tab = tab_from_path(target)
+            s.open_brief_html = ""
+            s.open_brief_title = ""
+            cmds.set_title(tab_title(s.tab))
+            true
+        }
+        _ => false,
+    }
+}

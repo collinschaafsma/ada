@@ -1,0 +1,275 @@
+namespace ada.serve
+
+priv fn bytes_to_str(bs: [u8]) -> str {
+    let buf = std.bytes.Bytes.with_capacity(bs.len)
+    for b in bs { buf.push_byte(b) }
+    buf.to_str() ?? ""
+}
+
+/// Extract a query parameter value from raw query string `a=1&b=2`.
+pub fn query_param(query: str, key: str) -> str {
+    if query.is_empty() || key.is_empty() { return "" }
+    let prefix = "$key="
+    for part in query.split("&") {
+        if part.starts_with(prefix) {
+            let v: view str = part[prefix.len()..]
+            return ada.mail.url_decode(v.to_owned())
+        }
+    }
+    ""
+}
+
+priv fn json_ok_resp<T: std.Json>(val: T) -> http.Response {
+    http.Response.json(200u16, val)
+        .with_header("Cache-Control", "no-store")
+}
+
+priv fn json_err_resp(status: u16, msg: str) -> http.Response {
+    http.Response.json(status, ApiErr { ok: false, error: msg.clone() })
+        .with_header("Cache-Control", "no-store")
+}
+
+priv fn serve_static_asset(
+    web_dir: str,
+    rel_path: str,
+    content_type: str,
+    cache_hdr: str,
+) -> http.Response needs { std.sys.Fs } {
+    let full = std.path.join(web_dir, rel_path)
+    let raw = std.sys.Fs.read(full) catch {
+        _ => return http.Response.text(404u16, "Asset not found: $rel_path\n")
+    }
+    http.Response.bytes(200u16, move raw)
+        .with_header("Content-Type", content_type)
+        .with_header("Cache-Control", cache_hdr)
+}
+
+priv fn handle_post_capture(cfg: ada.auto.AppConfig, body: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let doc = std.json.Doc.parse(body) catch {
+        _ => return json_err_resp(400u16, "invalid JSON")
+    }
+    let root = doc.root()
+    let text = match root.get("text") { .Some(v) => (v.as_str() ?? "").trim(), .None => "" }
+    if text.is_empty() {
+        return json_err_resp(400u16, "capture text is required")
+    }
+    let kind_raw = match root.get("kind") { .Some(v) => (v.as_str() ?? "").trim(), .None => "" }
+    let kind = if kind_raw.is_empty() || kind_raw == "auto" {
+        ada.life.infer_capture_kind(text)
+    } else {
+        kind_raw
+    }
+    let db = ada.life.open_life_db(cfg.db_path()) catch {
+        e => return json_err_resp(500u16, e.describe())
+    }
+    defer bsqlite.Database.close(move db)
+    let id = ada.life.db_add_capture(mut db, text, kind) catch {
+        e => return json_err_resp(500u16, e.describe())
+    }
+    json_ok_resp(ApiOk { ok: true, id, message: "Captured #$id [$kind]" })
+}
+
+priv fn handle_post_capture_done(cfg: ada.auto.AppConfig, body: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let doc = std.json.Doc.parse(body) catch {
+        _ => return json_err_resp(400u16, "invalid JSON")
+    }
+    let id = match doc.root().get("id") { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+    if id <= 0 { return json_err_resp(400u16, "valid capture id required") }
+    let db = ada.life.open_life_db(cfg.db_path()) catch {
+        e => return json_err_resp(500u16, e.describe())
+    }
+    defer bsqlite.Database.close(move db)
+    let _ = ada.life.db_complete_capture(mut db, id) catch {
+        e => return json_err_resp(500u16, e.describe())
+    }
+    json_ok_resp(ApiOk { ok: true, id, message: "Completed #$id" })
+}
+
+priv fn handle_post_goal(cfg: ada.auto.AppConfig, body: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let doc = std.json.Doc.parse(body) catch {
+        _ => return json_err_resp(400u16, "invalid JSON")
+    }
+    let root = doc.root()
+    let title = match root.get("title") { .Some(v) => (v.as_str() ?? "").trim(), .None => "" }
+    if title.is_empty() { return json_err_resp(400u16, "goal title required") }
+    let area_raw = match root.get("area") { .Some(v) => (v.as_str() ?? "").trim(), .None => "" }
+    let area = if area_raw.is_empty() { "company" } else { area_raw }
+    let target = match root.get("target") { .Some(v) => (v.as_str() ?? "").trim(), .None => "" }
+    let db = ada.life.open_life_db(cfg.db_path()) catch {
+        e => return json_err_resp(500u16, e.describe())
+    }
+    defer bsqlite.Database.close(move db)
+    let id = ada.life.db_add_goal(mut db, title, area, target) catch {
+        e => return json_err_resp(500u16, e.describe())
+    }
+    json_ok_resp(ApiOk { ok: true, id, message: "Added goal #$id" })
+}
+
+priv fn handle_post_goal_done(cfg: ada.auto.AppConfig, body: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let doc = std.json.Doc.parse(body) catch {
+        _ => return json_err_resp(400u16, "invalid JSON")
+    }
+    let id = match doc.root().get("id") { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+    if id <= 0 { return json_err_resp(400u16, "valid goal id required") }
+    let db = ada.life.open_life_db(cfg.db_path()) catch {
+        e => return json_err_resp(500u16, e.describe())
+    }
+    defer bsqlite.Database.close(move db)
+    let _ = ada.life.db_set_goal_status(mut db, id, "done") catch {
+        e => return json_err_resp(500u16, e.describe())
+    }
+    json_ok_resp(ApiOk { ok: true, id, message: "Completed goal #$id" })
+}
+
+priv fn handle_post_learn(cfg: ada.auto.AppConfig, body: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let doc = std.json.Doc.parse(body) catch {
+        _ => return json_err_resp(400u16, "invalid JSON")
+    }
+    let root = doc.root()
+    let title = match root.get("title") { .Some(v) => (v.as_str() ?? "").trim(), .None => "" }
+    if title.is_empty() { return json_err_resp(400u16, "topic or URL required") }
+    let url = if title.starts_with("http://") || title.starts_with("https://") {
+        title.clone()
+    } else {
+        match root.get("url") { .Some(v) => (v.as_str() ?? "").trim(), .None => "" }
+    }
+    let topic = match root.get("topic") { .Some(v) => (v.as_str() ?? "").trim(), .None => "" }
+    let db = ada.life.open_life_db(cfg.db_path()) catch {
+        e => return json_err_resp(500u16, e.describe())
+    }
+    defer bsqlite.Database.close(move db)
+    let id = ada.life.db_add_learn(mut db, title, url, topic, "") catch {
+        e => return json_err_resp(500u16, e.describe())
+    }
+    json_ok_resp(ApiOk { ok: true, id, message: "Queued #$id" })
+}
+
+priv fn handle_post_learn_done(cfg: ada.auto.AppConfig, body: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let doc = std.json.Doc.parse(body) catch {
+        _ => return json_err_resp(400u16, "invalid JSON")
+    }
+    let id = match doc.root().get("id") { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+    if id <= 0 { return json_err_resp(400u16, "valid learn id required") }
+    let db = ada.life.open_life_db(cfg.db_path()) catch {
+        e => return json_err_resp(500u16, e.describe())
+    }
+    defer bsqlite.Database.close(move db)
+    let _ = ada.life.db_mark_learn_studied(mut db, id) catch {
+        e => return json_err_resp(500u16, e.describe())
+    }
+    json_ok_resp(ApiOk { ok: true, id, message: "Marked studied #$id" })
+}
+
+priv fn handle_post_strava_sync(cfg: ada.auto.AppConfig) -> http.Response needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let token = ada.strava.strava_get_access_token(cfg) catch {
+        e => return json_err_resp(500u16, e.describe())
+    }
+    let now_sec: i64 = std.time.wall_ns() / 1_000_000_000
+    let gear = ada.strava.strava_fetch_athlete_gear(token) catch {
+        e => return json_err_resp(502u16, e.describe())
+    }
+    let acts = ada.strava.strava_fetch_activities(token, now_sec - (30 * 86_400), 2) catch {
+        e => return json_err_resp(502u16, e.describe())
+    }
+    let db = ada.strava.open_strava_db(cfg.db_path()) catch {
+        e => return json_err_resp(500u16, e.describe())
+    }
+    defer bsqlite.Database.close(move db)
+    let _ = ada.strava.strava_db_upsert_gear(mut db, gear.clone()) catch { _ => 0 }
+    let n = ada.strava.strava_db_upsert_activities(mut db, acts.clone()) catch {
+        e => return json_err_resp(500u16, e.describe())
+    }
+    json_ok_resp(ApiOk { ok: true, id: n.to_i64(), message: "Synced $n recent Strava activities" })
+}
+
+priv fn handle_post_mail_undo(cfg: ada.auto.AppConfig, body: str) -> http.Response needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let doc = std.json.Doc.parse(body) catch {
+        _ => return json_err_resp(400u16, "invalid JSON")
+    }
+    let root = doc.root()
+    let account = match root.get("account") { .Some(v) => (v.as_str() ?? "").trim(), .None => "" }
+    let id = match root.get("id") { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+    if account.is_empty() || id <= 0 {
+        return json_err_resp(400u16, "account and action id required")
+    }
+    let msg = undo_mail_action(cfg, account, id) catch {
+        e => return json_err_resp(500u16, e.describe())
+    }
+    json_ok_resp(ApiOk { ok: true, id, message: move msg })
+}
+
+pub fn handle_ada_http(
+    cfg: ada.auto.AppConfig,
+    web_dir: str,
+    mut req: http.Request,
+) -> http.Response needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let rid = req.route_id()
+    let body = bytes_to_str(req.body_bytes())
+    let query = bytes_to_str(req.query())
+
+    match rid {
+        1u32 => {
+            let ov = build_overview(cfg) catch {
+                e => return json_err_resp(500u16, e.describe())
+            }
+            json_ok_resp(ov)
+        }
+        2u32 => {
+            let job = query_param(query, "job")
+            let file = query_param(query, "file")
+            let det = load_digest_detail(cfg, job, file) catch {
+                e => return json_err_resp(404u16, e.describe())
+            }
+            json_ok_resp(det)
+        }
+        3u32 => handle_post_capture(cfg, body)
+        4u32 => handle_post_capture_done(cfg, body)
+        5u32 => handle_post_goal(cfg, body)
+        6u32 => handle_post_goal_done(cfg, body)
+        7u32 => handle_post_learn(cfg, body)
+        8u32 => handle_post_learn_done(cfg, body)
+        9u32 => handle_post_strava_sync(cfg)
+        10u32 => handle_post_mail_undo(cfg, body)
+        11u32 => json_ok_resp(ApiOk { ok: true, id: 0, message: "ada ok" })
+        // Static PWA assets & SPA routes
+        20u32 | 21u32 | 22u32 | 23u32 | 24u32 => serve_static_asset(web_dir, "index.html", "text/html; charset=utf-8", "no-cache")
+        30u32 => serve_static_asset(web_dir, "manifest.json", "application/manifest+json; charset=utf-8", "no-cache")
+        31u32 => serve_static_asset(web_dir, "sw.js", "application/javascript; charset=utf-8", "no-cache")
+        32u32 => serve_static_asset(web_dir, "icon.svg", "image/svg+xml", "public, max-age=86400")
+        33u32 => serve_static_asset(web_dir, "assets/ada-app.wasm", "application/wasm", "no-cache")
+        34u32 => serve_static_asset(web_dir, "assets/blood-dom.min.js", "application/javascript; charset=utf-8", "public, max-age=3600")
+        35u32 => serve_static_asset(web_dir, "assets/styles.css", "text/css; charset=utf-8", "no-cache")
+        _ => http.Response.text(404u16, "Not found\n")
+    }
+}
+
+pub layer AdaWebApp(cfg: ada.auto.AppConfig, web_dir: str): http.App needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/api/overview", 1u32)?
+        b.add(.Get, "/api/digest", 2u32)?
+        b.add(.Post, "/api/captures", 3u32)?
+        b.add(.Post, "/api/captures/done", 4u32)?
+        b.add(.Post, "/api/goals", 5u32)?
+        b.add(.Post, "/api/goals/done", 6u32)?
+        b.add(.Post, "/api/learn", 7u32)?
+        b.add(.Post, "/api/learn/done", 8u32)?
+        b.add(.Post, "/api/strava/sync", 9u32)?
+        b.add(.Post, "/api/mail/undo", 10u32)?
+        b.add(.Get, "/api/health", 11u32)?
+        b.add(.Get, "/", 20u32)?
+        b.add(.Get, "/briefs", 21u32)?
+        b.add(.Get, "/tasks", 22u32)?
+        b.add(.Get, "/fitness", 23u32)?
+        b.add(.Get, "/mail", 24u32)?
+        b.add(.Get, "/manifest.json", 30u32)?
+        b.add(.Get, "/sw.js", 31u32)?
+        b.add(.Get, "/icon.svg", 32u32)?
+        b.add(.Get, "/assets/ada-app.wasm", 33u32)?
+        b.add(.Get, "/assets/blood-dom.min.js", 34u32)?
+        b.add(.Get, "/assets/styles.css", 35u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        handle_ada_http(cfg, web_dir, mut req)
+    }
+}

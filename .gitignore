@@ -4,3 +4,6 @@ target/
 *.db
 *.db-wal
 *.db-shm
+web/.blood-web/
+web/target/
+web/dist/

@@ -1,0 +1,781 @@
+namespace ada_web
+
+pub fn draw(s: State, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class("app-shell")
+        draw_topbar(s, mut v)
+        if !s.notice.is_empty() {
+            v.div { v =>
+                v.class("toast")
+                v.span { v => v.text(s.notice) }
+                v.button { v =>
+                    v.type_attr("button")
+                    v.class("toast-x")
+                    v.on_click(.DismissNotice)
+                    v.text("×")
+                }
+            }
+        }
+        if !s.load_error.is_empty() {
+            v.div { v =>
+                v.class("error-banner")
+                v.span { v => v.text(s.load_error) }
+                v.button { v =>
+                    v.type_attr("button")
+                    v.class("btn-sm")
+                    v.on_click(.Refresh)
+                    v.text("Retry")
+                }
+            }
+        }
+        v.main_el { v =>
+            v.class("main-scroll")
+            match s.tab {
+                .Today => draw_today(s, mut v)
+                .Briefs => draw_briefs(s, mut v)
+                .Tasks => draw_tasks(s, mut v)
+                .Fitness => draw_fitness(s, mut v)
+                .Mail => draw_mail(s, mut v)
+            }
+        }
+        draw_bottom_nav(s.tab, mut v)
+    }
+}
+
+priv fn draw_topbar(s: State, mut v: web.View<Msg>) {
+    v.header { v =>
+        v.class("topbar")
+        v.div { v =>
+            v.class("brand")
+            v.span { v =>
+                v.class("brand-dot")
+            }
+            v.span { v =>
+                v.class("brand-name")
+                v.text("Ada")
+            }
+            v.span { v =>
+                v.class("brand-sub")
+                let label = match s.tab {
+                    .Today => "Today"
+                    .Briefs => "Briefs"
+                    .Tasks => "Tasks"
+                    .Fitness => "Fitness"
+                    .Mail => "Mail"
+                }
+                v.text(label)
+            }
+        }
+        v.button { v =>
+            v.type_attr("button")
+            v.class(if s.loading || s.busy { "refresh-btn spinning" } else { "refresh-btn" })
+            v.aria_label("Refresh")
+            v.on_click(.Refresh)
+            v.text(if s.loading || s.busy { "Syncing…" } else { "↻ Refresh" })
+        }
+    }
+}
+
+// ===========================================================================
+// TAB 1: TODAY
+// ===========================================================================
+
+priv fn draw_today(s: State, mut v: web.View<Msg>) {
+    // Quick Capture card (voice dictation friendly on iOS)
+    draw_quick_capture_card(s, mut v)
+
+    // Upcoming meetings
+    v.section { v =>
+        v.class("card")
+        v.div { v =>
+            v.class("card-hdr")
+            v.h2 { v => v.text("Upcoming Meetings") }
+            v.span { v =>
+                v.class("pill")
+                v.text("${s.data.meetings.len()}")
+            }
+        }
+        if s.data.meetings.is_empty() {
+            v.p { v =>
+                v.class("muted")
+                v.text("Clear calendar for the next 24 hours.")
+            }
+        } else {
+            for m in s.data.meetings {
+                v.div { v =>
+                    v.class("row-item")
+                    v.div { v =>
+                        v.class("row-main")
+                        v.div { v =>
+                            v.class("row-title")
+                            v.text(m.summary)
+                        }
+                        v.div { v =>
+                            v.class("row-meta")
+                            let att = if m.attendees.is_empty() { "" } else { " · ${m.attendees}" }
+                            v.text("${m.start_time}$att")
+                        }
+                    }
+                    if !m.meeting_link.is_empty() {
+                        v.a(m.meeting_link) { v =>
+                            v.class("btn-link")
+                            v.attr("target", "_blank")
+                            v.attr("rel", "noopener")
+                            v.text("Join")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Open Captures preview
+    v.section { v =>
+        v.class("card")
+        v.div { v =>
+            v.class("card-hdr")
+            v.h2 { v => v.text("Open Captures") }
+            v.button { v =>
+                v.type_attr("button")
+                v.class("link-btn")
+                v.on_click(.GoTab(.Tasks))
+                v.text("All (${s.data.captures.len()}) →")
+            }
+        }
+        if s.data.captures.is_empty() {
+            v.p { v =>
+                v.class("muted")
+                v.text("Inbox zero on captures.")
+            }
+        } else {
+            let show = if s.data.captures.len() < 5 { s.data.captures.len() } else { 5 }
+            for i in 0..show {
+                let c = s.data.captures[i]
+                draw_capture_row(c, mut v)
+            }
+        }
+    }
+
+    // Strava 7-day quick pulse
+    v.section { v =>
+        v.class("card")
+        v.div { v =>
+            v.class("card-hdr")
+            v.h2 { v => v.text("Training Pulse (7d)") }
+            v.button { v =>
+                v.type_attr("button")
+                v.class("link-btn")
+                v.on_click(.GoTab(.Fitness))
+                v.text("Strava →")
+            }
+        }
+        v.div { v =>
+            v.class("stat-grid")
+            draw_stat_tile("${s.data.strava.days7_count}", "Sessions", mut v)
+            draw_stat_tile("${s.data.strava.days7_miles} mi", "Distance", mut v)
+            draw_stat_tile("${s.data.strava.days7_feet} ft", "Climbing", mut v)
+            draw_stat_tile(s.data.strava.days7_time, "Moving", mut v)
+        }
+    }
+
+    // Latest Briefs preview
+    v.section { v =>
+        v.class("card")
+        v.div { v =>
+            v.class("card-hdr")
+            v.h2 { v => v.text("Latest Briefs") }
+            v.button { v =>
+                v.type_attr("button")
+                v.class("link-btn")
+                v.on_click(.GoTab(.Briefs))
+                v.text("All →")
+            }
+        }
+        if s.data.digests.is_empty() {
+            v.p { v =>
+                v.class("muted")
+                v.text("No briefs saved yet.")
+            }
+        } else {
+            let show = if s.data.digests.len() < 4 { s.data.digests.len() } else { 4 }
+            for i in 0..show {
+                draw_digest_card_row(i, s.data.digests[i], mut v)
+            }
+        }
+    }
+}
+
+priv fn draw_quick_capture_card(s: State, mut v: web.View<Msg>) {
+    v.section { v =>
+        v.class("card capture-card")
+        v.form { v =>
+            v.on_submit(.CapSubmit)
+            v.div { v =>
+                v.class("cap-row")
+                v.input { v =>
+                    v.class("text-input")
+                    v.type_attr("text")
+                    v.placeholder("Jot down a thought, errand, or BFS task…")
+                    v.prop_str("value", s.draft_cap)
+                    v.on_input(.CapInput)
+                }
+                v.button { v =>
+                    v.type_attr("submit")
+                    v.class("btn-primary")
+                    v.text("Add")
+                }
+            }
+            v.div { v =>
+                v.class("cap-meta-row")
+                v.select { v =>
+                    v.class("select-sm")
+                    v.aria_label("Category")
+                    v.on_change(.CapKindPick)
+                    draw_opt("auto", "Auto-tag", s.draft_cap_kind, mut v)
+                    draw_opt("bfs", "BFS", s.draft_cap_kind, mut v)
+                    draw_opt("errand", "Errand", s.draft_cap_kind, mut v)
+                    draw_opt("health", "Health", s.draft_cap_kind, mut v)
+                    draw_opt("learn", "Learn", s.draft_cap_kind, mut v)
+                    draw_opt("idea", "Idea", s.draft_cap_kind, mut v)
+                }
+                v.span { v =>
+                    v.class("hint")
+                    v.text("Tip: tap mic on iOS keyboard to dictate")
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_opt(val: str, label: str, current: str, mut v: web.View<Msg>) {
+    v.option { v =>
+        v.attr("value", val)
+        if val == current { v.attr("selected", "selected") }
+        v.text(label)
+    }
+}
+
+priv fn draw_capture_row(c: CaptureRow, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class("row-item")
+        v.button { v =>
+            v.type_attr("button")
+            v.class("check-btn")
+            v.aria_label("Mark done")
+            v.on_click(.CapDone(c.id))
+            v.text("○")
+        }
+        v.div { v =>
+            v.class("row-main")
+            v.div { v =>
+                v.class("row-title")
+                v.text(c.text)
+            }
+            v.div { v =>
+                v.class("row-meta")
+                v.span { v =>
+                    v.class("tag tag-${c.kind}")
+                    v.text(c.kind)
+                }
+                v.span { v => v.text(" ${c.created_at}") }
+            }
+        }
+    }
+}
+
+priv fn draw_stat_tile(val: str, label: str, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class("stat-tile")
+        v.div { v =>
+            v.class("stat-val")
+            v.text(val)
+        }
+        v.div { v =>
+            v.class("stat-lbl")
+            v.text(label)
+        }
+    }
+}
+
+// ===========================================================================
+// TAB 2: BRIEFS
+// ===========================================================================
+
+priv fn brief_matches_filter(filter: str, job_id: str) -> bool {
+    if filter == "all" { return true }
+    if filter == "ai" { return job_id == "x-ai-digest" || job_id == "ai-research-digest" || job_id == "learning-deep-dive" }
+    if filter == "work" { return job_id == "work-morning-brief" }
+    if filter == "life" { return job_id == "personal-finance-brief" || job_id == "life-admin-radar" || job_id == "weekly-agency-review" }
+    true
+}
+
+priv fn draw_briefs(s: State, mut v: web.View<Msg>) {
+    if s.brief_loading || !s.open_brief_html.is_empty() {
+        v.section { v =>
+            v.class("card reader-card")
+            v.div { v =>
+                v.class("reader-hdr")
+                v.button { v =>
+                    v.type_attr("button")
+                    v.class("btn-sm")
+                    v.on_click(.CloseBrief)
+                    v.text("← Back")
+                }
+                v.div { v =>
+                    v.class("reader-meta")
+                    v.div { v =>
+                        v.class("row-title")
+                        v.text(s.open_brief_title)
+                    }
+                    v.div { v =>
+                        v.class("row-meta")
+                        v.text(s.open_brief_date)
+                    }
+                }
+            }
+            if s.brief_loading {
+                v.p { v =>
+                    v.class("muted")
+                    v.text("Loading brief…")
+                }
+            } else {
+                v.div { v =>
+                    v.class("prose")
+                    v.raw_html(web.SafeHtml.raw_trusted(s.open_brief_html.clone()))
+                }
+            }
+        }
+        return
+    }
+
+    v.div { v =>
+        v.class("chip-bar")
+        draw_chip("All", s.brief_filter == "all", .BriefFilterAll, mut v)
+        draw_chip("AI & Learn", s.brief_filter == "ai", .BriefFilterAi, mut v)
+        draw_chip("Work", s.brief_filter == "work", .BriefFilterWork, mut v)
+        draw_chip("Finance & Life", s.brief_filter == "life", .BriefFilterLife, mut v)
+    }
+
+    v.section { v =>
+        v.class("card")
+        let shown: u64 = 0
+        for i in 0..s.data.digests.len() {
+            let d = s.data.digests[i]
+            if !brief_matches_filter(s.brief_filter, d.job_id) { continue }
+            draw_digest_card_row(i, d, mut v)
+            shown += 1
+        }
+        if shown == 0 {
+            v.p { v =>
+                v.class("muted")
+                v.text("No briefs in this category yet.")
+            }
+        }
+    }
+}
+
+priv fn draw_digest_card_row(idx: u64, d: DigestRow, mut v: web.View<Msg>) {
+    v.button { v =>
+        v.type_attr("button")
+        v.class("digest-row")
+        v.on_click(.OpenBrief(idx))
+        v.div { v =>
+            v.class("digest-top")
+            v.span { v =>
+                v.class("row-title")
+                v.text(d.job_name)
+            }
+            v.span { v =>
+                v.class("row-meta")
+                v.text(d.date)
+            }
+        }
+        v.div { v =>
+            v.class("digest-preview")
+            v.text(d.preview)
+        }
+    }
+}
+
+// ===========================================================================
+// TAB 3: TASKS, GOALS & LEARNING
+// ===========================================================================
+
+priv fn draw_tasks(s: State, mut v: web.View<Msg>) {
+    draw_quick_capture_card(s, mut v)
+
+    v.div { v =>
+        v.class("chip-bar")
+        draw_chip("All", s.cap_filter == .All, .CapFilterSet(.All), mut v)
+        draw_chip("BFS", s.cap_filter == .Bfs, .CapFilterSet(.Bfs), mut v)
+        draw_chip("Errand", s.cap_filter == .Errand, .CapFilterSet(.Errand), mut v)
+        draw_chip("Health", s.cap_filter == .Health, .CapFilterSet(.Health), mut v)
+        draw_chip("Learn", s.cap_filter == .Learn, .CapFilterSet(.Learn), mut v)
+    }
+
+    v.section { v =>
+        v.class("card")
+        v.div { v =>
+            v.class("card-hdr")
+            v.h2 { v => v.text("Open Captures") }
+            v.span { v =>
+                v.class("pill")
+                v.text("${s.data.captures.len()}")
+            }
+        }
+        let shown: u64 = 0
+        for c in s.data.captures {
+            if !filter_matches(s.cap_filter, c.kind) { continue }
+            draw_capture_row(c, mut v)
+            shown += 1
+        }
+        if shown == 0 {
+            v.p { v =>
+                v.class("muted")
+                v.text("Nothing open here.")
+            }
+        }
+    }
+
+    // Active Goals
+    v.section { v =>
+        v.class("card")
+        v.div { v =>
+            v.class("card-hdr")
+            v.h2 { v => v.text("Active Goals") }
+            v.span { v =>
+                v.class("pill")
+                v.text("${s.data.goals.len()}")
+            }
+        }
+        for g in s.data.goals {
+            v.div { v =>
+                v.class("row-item")
+                v.button { v =>
+                    v.type_attr("button")
+                    v.class("check-btn")
+                    v.aria_label("Complete goal")
+                    v.on_click(.GoalDone(g.id))
+                    v.text("○")
+                }
+                v.div { v =>
+                    v.class("row-main")
+                    v.div { v =>
+                        v.class("row-title")
+                        v.text(g.title)
+                    }
+                    v.div { v =>
+                        v.class("row-meta")
+                        v.span { v =>
+                            v.class("tag")
+                            v.text(g.area)
+                        }
+                        if !g.target.is_empty() {
+                            v.span { v => v.text(" ${g.target}") }
+                        }
+                    }
+                }
+            }
+        }
+        v.form { v =>
+            v.class("inline-add")
+            v.on_submit(.GoalSubmit)
+            v.input { v =>
+                v.class("text-input")
+                v.type_attr("text")
+                v.placeholder("Add a goal…")
+                v.prop_str("value", s.draft_goal)
+                v.on_input(.GoalInput)
+            }
+            v.select { v =>
+                v.class("select-sm")
+                v.on_change(.GoalAreaPick)
+                draw_opt("company", "BFS", s.draft_goal_area, mut v)
+                draw_opt("health", "Health", s.draft_goal_area, mut v)
+                draw_opt("learning", "Learn", s.draft_goal_area, mut v)
+                draw_opt("personal", "Personal", s.draft_goal_area, mut v)
+            }
+            v.button { v =>
+                v.type_attr("submit")
+                v.class("btn-sm")
+                v.text("+")
+            }
+        }
+    }
+
+    // Learning Queue
+    v.section { v =>
+        v.class("card")
+        v.div { v =>
+            v.class("card-hdr")
+            v.h2 { v => v.text("Learning Queue") }
+            v.span { v =>
+                v.class("pill")
+                v.text("${s.data.learning.len()}")
+            }
+        }
+        if s.data.learning.is_empty() {
+            v.p { v =>
+                v.class("muted")
+                v.text("Queue empty — add an article, paper, or topic for your 3x/week deep dives.")
+            }
+        } else {
+            for l in s.data.learning {
+                v.div { v =>
+                    v.class("row-item")
+                    v.button { v =>
+                        v.type_attr("button")
+                        v.class("check-btn")
+                        v.aria_label("Mark studied")
+                        v.on_click(.LearnDone(l.id))
+                        v.text("○")
+                    }
+                    v.div { v =>
+                        v.class("row-main")
+                        v.div { v =>
+                            v.class("row-title")
+                            v.text(l.title)
+                        }
+                        if !l.topic.is_empty() {
+                            v.div { v =>
+                                v.class("row-meta")
+                                v.text(l.topic)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        v.form { v =>
+            v.class("inline-add")
+            v.on_submit(.LearnSubmit)
+            v.input { v =>
+                v.class("text-input")
+                v.type_attr("text")
+                v.placeholder("Paste URL or topic to study…")
+                v.prop_str("value", s.draft_learn)
+                v.on_input(.LearnInput)
+            }
+            v.button { v =>
+                v.type_attr("submit")
+                v.class("btn-sm")
+                v.text("+")
+            }
+        }
+    }
+}
+
+// ===========================================================================
+// TAB 4: FITNESS (STRAVA)
+// ===========================================================================
+
+priv fn draw_fitness(s: State, mut v: web.View<Msg>) {
+    v.section { v =>
+        v.class("card")
+        v.div { v =>
+            v.class("card-hdr")
+            v.h2 { v => v.text("Last 7 Days") }
+            v.button { v =>
+                v.type_attr("button")
+                v.class("btn-primary btn-sm")
+                v.on_click(.StravaSync)
+                v.text("Sync Strava")
+            }
+        }
+        v.div { v =>
+            v.class("stat-grid")
+            draw_stat_tile("${s.data.strava.days7_count}", "Rides/Acts", mut v)
+            draw_stat_tile("${s.data.strava.days7_miles} mi", "Distance", mut v)
+            draw_stat_tile("${s.data.strava.days7_feet} ft", "Climbing", mut v)
+            draw_stat_tile(s.data.strava.days7_time, "Moving", mut v)
+        }
+    }
+
+    v.section { v =>
+        v.class("card")
+        v.div { v =>
+            v.class("card-hdr")
+            v.h2 { v => v.text("Last 30 Days") }
+        }
+        v.div { v =>
+            v.class("stat-grid")
+            draw_stat_tile("${s.data.strava.days30_count}", "Sessions", mut v)
+            draw_stat_tile("${s.data.strava.days30_miles} mi", "Distance", mut v)
+            draw_stat_tile("${s.data.strava.days30_feet} ft", "Climbing", mut v)
+            draw_stat_tile(s.data.strava.days30_time, "Moving", mut v)
+        }
+    }
+
+    v.section { v =>
+        v.class("card")
+        v.div { v =>
+            v.class("card-hdr")
+            v.h2 { v => v.text("Recent Activities") }
+        }
+        if s.data.strava.activities.is_empty() {
+            v.p { v =>
+                v.class("muted")
+                v.text("No synced Strava activities yet. Tap Sync Strava above.")
+            }
+        } else {
+            for a in s.data.strava.activities {
+                v.div { v =>
+                    v.class("row-item")
+                    v.div { v =>
+                        v.class("row-main")
+                        v.div { v =>
+                            v.class("row-title")
+                            v.text(a.name)
+                        }
+                        v.div { v =>
+                            v.class("row-meta")
+                            let w_txt = if a.watts > 0 { " · ${a.watts}W" } else { "" }
+                            let hr_txt = if a.hr > 0 { " · ${a.hr} bpm" } else { "" }
+                            let g_txt = if !a.gear.is_empty() { " · ${a.gear}" } else { "" }
+                            v.text("${a.date} · ${a.sport} · ${a.miles} mi · ${a.feet} ft · ${a.time}$w_txt$hr_txt$g_txt")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !s.data.strava.gear.is_empty() {
+        v.section { v =>
+            v.class("card")
+            v.div { v =>
+                v.class("card-hdr")
+                v.h2 { v => v.text("Bikes & Gear") }
+            }
+            for g in s.data.strava.gear {
+                v.div { v =>
+                    v.class("row-item")
+                    v.div { v =>
+                        v.class("row-main")
+                        v.div { v =>
+                            v.class("row-title")
+                            let p = if g.primary { " ★" } else { "" }
+                            v.text("${g.name}$p")
+                        }
+                        v.div { v =>
+                            v.class("row-meta")
+                            v.text(g.gear_type)
+                        }
+                    }
+                    v.span { v =>
+                        v.class("pill")
+                        v.text("${g.miles} mi")
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ===========================================================================
+// TAB 5: MAIL AUDIT & UNDO
+// ===========================================================================
+
+priv fn draw_mail(s: State, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class("chip-bar")
+        draw_chip("All", s.mail_filter == "all", .MailFilterAll, mut v)
+        draw_chip("Work", s.mail_filter == "work", .MailFilterWork, mut v)
+        draw_chip("Personal", s.mail_filter == "personal", .MailFilterPersonal, mut v)
+    }
+
+    v.section { v =>
+        v.class("card")
+        v.div { v =>
+            v.class("card-hdr")
+            v.h2 { v => v.text("Recently Archived Mail") }
+            v.span { v =>
+                v.class("pill")
+                v.text("${s.data.mail_log.len()}")
+            }
+        }
+        let shown: u64 = 0
+        for i in 0..s.data.mail_log.len() {
+            let m = s.data.mail_log[i]
+            if s.mail_filter != "all" && m.account != s.mail_filter { continue }
+            shown += 1
+            v.div { v =>
+                v.class("row-item")
+                v.div { v =>
+                    v.class("row-main")
+                    v.div { v =>
+                        v.class("row-title")
+                        v.text(if m.subject.is_empty() { "(No subject)" } else { m.subject })
+                    }
+                    v.div { v =>
+                        v.class("row-meta")
+                        v.span { v =>
+                            v.class("tag tag-${m.category}")
+                            v.text("${m.account}/${m.category}")
+                        }
+                        v.span { v => v.text(" ${m.from} · ${m.acted_at}") }
+                    }
+                }
+                if m.undone {
+                    v.span { v =>
+                        v.class("muted-sm")
+                        v.text("Restored")
+                    }
+                } else {
+                    v.button { v =>
+                        v.type_attr("button")
+                        v.class("btn-sm")
+                        v.on_click(.MailUndo(i))
+                        v.text("Undo")
+                    }
+                }
+            }
+        }
+        if shown == 0 {
+            v.p { v =>
+                v.class("muted")
+                v.text("No archived messages in this view.")
+            }
+        }
+    }
+}
+
+// ===========================================================================
+// SHARED CHIPS & BOTTOM NAV
+// ===========================================================================
+
+priv fn draw_chip(label: str, active: bool, msg: Msg, mut v: web.View<Msg>) {
+    v.button { v =>
+        v.type_attr("button")
+        v.class(if active { "chip active" } else { "chip" })
+        v.on_click(msg)
+        v.text(label)
+    }
+}
+
+priv fn draw_bottom_nav(active: Tab, mut v: web.View<Msg>) {
+    v.nav { v =>
+        v.class("bottom-nav")
+        draw_nav_item(.Today, "Today", "◉", active == .Today, mut v)
+        draw_nav_item(.Briefs, "Briefs", "▤", active == .Briefs, mut v)
+        draw_nav_item(.Tasks, "Tasks", "✓", active == .Tasks, mut v)
+        draw_nav_item(.Fitness, "Fitness", "⚡", active == .Fitness, mut v)
+        draw_nav_item(.Mail, "Mail", "✉", active == .Mail, mut v)
+    }
+}
+
+priv fn draw_nav_item(tab: Tab, label: str, icon: str, is_active: bool, mut v: web.View<Msg>) {
+    v.button { v =>
+        v.type_attr("button")
+        v.class(if is_active { "nav-btn active" } else { "nav-btn" })
+        v.on_click(.GoTab(tab))
+        v.span { v =>
+            v.class("nav-icon")
+            v.text(icon)
+        }
+        v.span { v =>
+            v.class("nav-label")
+            v.text(label)
+        }
+    }
+}

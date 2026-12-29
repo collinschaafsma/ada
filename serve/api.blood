@@ -1,0 +1,486 @@
+namespace ada.serve
+
+@derive(std.Json)
+pub struct ApiCapture {
+    pub id: i64
+    pub text: str
+    pub kind: str
+    pub created_at: str
+}
+
+@derive(std.Json)
+pub struct ApiGoal {
+    pub id: i64
+    pub title: str
+    pub area: str
+    pub target: str
+}
+
+@derive(std.Json)
+pub struct ApiLearn {
+    pub id: i64
+    pub title: str
+    pub url: str
+    pub topic: str
+}
+
+@derive(std.Json)
+pub struct ApiMeeting {
+    pub summary: str
+    pub start_time: str
+    pub end_time: str
+    pub meeting_link: str
+    pub attendees: str
+}
+
+@derive(std.Json)
+pub struct ApiStravaAct {
+    pub id: i64
+    pub date: str
+    pub sport: str
+    pub name: str
+    pub miles: str
+    pub feet: i64
+    pub time: str
+    pub watts: i64
+    pub hr: i64
+    pub gear: str
+}
+
+@derive(std.Json)
+pub struct ApiStravaGear {
+    pub name: str
+    pub gear_type: str
+    pub miles: str
+    pub primary: bool
+}
+
+@derive(std.Json)
+pub struct ApiStrava {
+    pub days7_count: i64 = 0
+    pub days7_miles: str = "0.0"
+    pub days7_feet: i64 = 0
+    pub days7_time: str = "0m"
+    pub days30_count: i64 = 0
+    pub days30_miles: str = "0.0"
+    pub days30_feet: i64 = 0
+    pub days30_time: str = "0m"
+    pub activities: Vec<ApiStravaAct> = []
+    pub gear: Vec<ApiStravaGear> = []
+}
+
+@derive(std.Json)
+pub struct ApiDigestItem {
+    pub job_id: str
+    pub job_name: str
+    pub file: str
+    pub date: str
+    pub preview: str
+}
+
+@derive(std.Json)
+pub struct ApiMailAction {
+    pub id: i64
+    pub account: str
+    pub from: str
+    pub subject: str
+    pub category: str
+    pub acted_at: str
+    pub undone: bool
+}
+
+@derive(std.Json)
+pub struct ApiOverview {
+    pub generated_at: str
+    pub captures: Vec<ApiCapture> = []
+    pub goals: Vec<ApiGoal> = []
+    pub learning: Vec<ApiLearn> = []
+    pub meetings: Vec<ApiMeeting> = []
+    pub strava: ApiStrava = ApiStrava {}
+    pub digests: Vec<ApiDigestItem> = []
+    pub mail_log: Vec<ApiMailAction> = []
+}
+
+@derive(std.Json)
+pub struct ApiDigestDetail {
+    pub job_id: str
+    pub file: str
+    pub html: str
+}
+
+@derive(std.Json)
+pub struct ApiOk {
+    pub ok: bool = true
+    pub id: i64 = 0
+    pub message: str = ""
+}
+
+@derive(std.Json)
+pub struct ApiErr {
+    pub ok: bool = false
+    pub error: str
+}
+
+/// Strictly validate a digest path segment (no slashes, no `..`, no empty, ASCII safe).
+pub fn is_safe_segment(s: str) -> bool {
+    if s.is_empty() || s.len() > 140 { return false }
+    if s == "." || s == ".." || s.contains("..") { return false }
+    for b in std.bytes.of_str(s) {
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn friendly_job_name(job_id: str) -> str {
+    match job_id {
+        "x-ai-digest" => "X AI Briefing"
+        "ai-research-digest" => "AI Research & Engineering"
+        "work-morning-brief" => "Work Morning Prep"
+        "personal-finance-brief" => "Personal Finance & Bills"
+        "life-admin-radar" => "Life-Admin Radar"
+        "learning-deep-dive" => "Learning Deep Dive"
+        "weekly-agency-review" => "Weekly Agency Review"
+        _ => job_id.clone()
+    }
+}
+
+priv fn extract_digest_date(filename: str) -> str {
+    // Handles both `2026-12-29_080000.md` and `dryrun_2026-12-29_100055.md`.
+    let clean = if filename.starts_with("dryrun_") {
+        let v: view str = filename[7..]
+        v.to_owned()
+    } else {
+        filename.clone()
+    }
+    if clean.len() >= 10 {
+        return ada.auto.clip_utf8(clean, 10)
+    }
+    clean
+}
+
+priv fn extract_preview(md_text: str) -> str {
+    for line in md_text.split("\n") {
+        let t = line.trim()
+        if t.is_empty() || t.starts_with("#") || t.starts_with("---") || t.starts_with("|") {
+            continue
+        }
+        let cleaned = t.replace("**", "").replace("*", "")
+        if cleaned.len() >= 12 {
+            return ada.auto.clip_utf8(cleaned, 140)
+        }
+    }
+    ada.auto.clip_utf8(md_text.trim(), 140)
+}
+
+/// Collect the latest digests from `~/.local/share/ada/digests/<job_id>/*.md` (sorted newest first).
+pub fn collect_digests(cfg: ada.auto.AppConfig) -> Vec<ApiDigestItem> needs { std.sys.Fs } {
+    let out: Vec<ApiDigestItem> = []
+    let root = cfg.digests_dir()
+    if !(std.sys.Fs.exists(root) ?? false) { return out }
+    let job_dirs = std.sys.Fs.list(root) catch { _ => return out }
+
+    let candidates: Vec<(str, ApiDigestItem)> = []
+    for jd in job_dirs {
+        let job_id = jd.name
+        if !is_safe_segment(job_id) { continue }
+        let jpath = std.path.join(root, job_id)
+        let files = std.sys.Fs.list(jpath) catch { _ => continue }
+        // Pick up to 3 most recent `.md` files per job (preferring real runs over dryruns if same day).
+        let md_names: Vec<str> = []
+        for f in files {
+            if f.name.ends_with(".md") && is_safe_segment(f.name) {
+                md_names.push(f.name.clone())
+            }
+        }
+        if md_names.is_empty() { continue }
+        // Sort descending by date + filename (simple insertion sort on small list).
+        for a in 0..md_names.len() {
+            for b in (a + 1)..md_names.len() {
+                let ka = "${extract_digest_date(md_names[a])}_${md_names[a]}"
+                let kb = "${extract_digest_date(md_names[b])}_${md_names[b]}"
+                if kb > ka {
+                    let tmp = md_names[a].clone()
+                    md_names[a] = md_names[b].clone()
+                    md_names[b] = move tmp
+                }
+            }
+        }
+        let keep_n = if md_names.len() < 3 { md_names.len() } else { 3 }
+        for k in 0..keep_n {
+            let fname = md_names[k].clone()
+            let fpath = std.path.join(jpath, fname)
+            let txt = std.sys.Fs.read_text(fpath) ?? ""
+            let dt = extract_digest_date(fname)
+            let sort_key = "${dt}_${fname}"
+            candidates.push((move sort_key, ApiDigestItem {
+                job_id: job_id.clone()
+                job_name: friendly_job_name(job_id)
+                file: move fname
+                date: move dt
+                preview: extract_preview(txt)
+            }))
+        }
+    }
+
+    // Sort all candidates newest first.
+    for a in 0..candidates.len() {
+        for b in (a + 1)..candidates.len() {
+            if candidates[b].0 > candidates[a].0 {
+                let tmp = candidates[a].clone()
+                candidates[a] = candidates[b].clone()
+                candidates[b] = move tmp
+            }
+        }
+    }
+    let cap = if candidates.len() < 24 { candidates.len() } else { 24 }
+    for i in 0..cap {
+        out.push(candidates[i].1.clone())
+    }
+    out
+}
+
+pub fn load_digest_detail(
+    cfg: ada.auto.AppConfig,
+    job_id: str,
+    file: str,
+) -> ApiDigestDetail needs { std.sys.Fs } fails { ada.auto.AdaError } {
+    if !is_safe_segment(job_id) || !is_safe_segment(file) || !file.ends_with(".md") {
+        fail .Config { message: "invalid digest path" }
+    }
+    let path = std.path.join(std.path.join(cfg.digests_dir(), job_id), file)
+    if !(std.sys.Fs.exists(path) ?? false) {
+        fail .Io { message: "digest not found" }
+    }
+    let md_text = std.sys.Fs.read_text(path) catch {
+        _ => fail .Io { message: "failed reading digest" }
+    }
+    let html = md.to_html(md_text)
+    ApiDigestDetail {
+        job_id: job_id.clone()
+        file: file.clone()
+        html: move html
+    }
+}
+
+/// Build the full JSON overview payload directly from SQLite + saved digests + Google Calendar.
+pub fn build_overview(
+    cfg: ada.auto.AppConfig,
+) -> ApiOverview needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ada.auto.AdaError } {
+    let ov = ApiOverview {
+        generated_at: ada.auto.utc_now_iso()
+    }
+
+    // 1. Life DB: captures, goals, learning queue
+    let ldb = ada.life.open_life_db(cfg.db_path())?
+    let caps = ada.life.db_list_captures(mut ldb, false, 60) catch { _ => [] }
+    let goals = ada.life.db_list_goals(mut ldb, false) catch { _ => [] }
+    let learns = ada.life.db_list_learn(mut ldb, false, 40) catch { _ => [] }
+    bsqlite.Database.close(move ldb)
+
+    for c in caps {
+        ov.captures.push(ApiCapture {
+            id: c.id
+            text: c.text.clone()
+            kind: c.kind.clone()
+            created_at: ada.auto.clip_utf8(c.created_at, 10)
+        })
+    }
+    for g in goals {
+        ov.goals.push(ApiGoal {
+            id: g.id
+            title: g.title.clone()
+            area: g.area.clone()
+            target: g.target.clone()
+        })
+    }
+    for l in learns {
+        ov.learning.push(ApiLearn {
+            id: l.id
+            title: l.title.clone()
+            url: l.url.clone()
+            topic: l.topic.clone()
+        })
+    }
+
+    // 2. Strava DB: 7d & 30d volume + recent rides/hikes + gear
+    let sdb = ada.strava.open_strava_db(cfg.db_path())?
+    let now_sec: i64 = std.time.wall_ns() / 1_000_000_000
+    let acts30 = ada.strava.strava_db_list_activities(mut sdb, now_sec - (30 * 86_400), 60) catch { _ => [] }
+    let acts_recent = if acts30.len() >= 10 {
+        acts30.clone()
+    } else {
+        ada.strava.strava_db_list_activities(mut sdb, 0, 20) catch { _ => [] }
+    }
+    let gear_list = ada.strava.strava_db_list_gear(mut sdb) catch { _ => [] }
+    bsqlite.Database.close(move sdb)
+
+    let gear_map: Map<str, str> = Map.new()
+    for g in gear_list {
+        gear_map.insert(g.gear_id.clone(), g.name.clone())
+        ov.strava.gear.push(ApiStravaGear {
+            name: g.name.clone()
+            gear_type: g.gear_type.clone()
+            miles: ada.strava.fmt_tenths(ada.strava.meters_to_miles(g.distance_m))
+            primary: g.is_primary
+        })
+    }
+
+    let cutoff7 = now_sec - (7 * 86_400)
+    let c7: i64 = 0
+    let m7: f64 = 0.0
+    let e7: f64 = 0.0
+    let s7: i64 = 0
+    let c30: i64 = 0
+    let m30: f64 = 0.0
+    let e30: f64 = 0.0
+    let s30: i64 = 0
+    for a in acts30 {
+        c30 += 1
+        m30 += a.distance_m
+        e30 += a.elevation_m
+        s30 += a.moving_sec
+        if a.start_epoch >= cutoff7 {
+            c7 += 1
+            m7 += a.distance_m
+            e7 += a.elevation_m
+            s7 += a.moving_sec
+        }
+    }
+    ov.strava.days7_count = c7
+    ov.strava.days7_miles = ada.strava.fmt_tenths(ada.strava.meters_to_miles(m7))
+    ov.strava.days7_feet = ada.strava.meters_to_feet(e7)
+    ov.strava.days7_time = ada.strava.format_duration_hm(s7)
+    ov.strava.days30_count = c30
+    ov.strava.days30_miles = ada.strava.fmt_tenths(ada.strava.meters_to_miles(m30))
+    ov.strava.days30_feet = ada.strava.meters_to_feet(e30)
+    ov.strava.days30_time = ada.strava.format_duration_hm(s30)
+
+    let show_a = if acts_recent.len() < 15 { acts_recent.len() } else { 15 }
+    for i in 0..show_a {
+        let a = acts_recent[i]
+        let gname = gear_map.get(a.gear_id) catch { std.NotFound => "" }
+        ov.strava.activities.push(ApiStravaAct {
+            id: a.strava_id
+            date: ada.auto.clip_utf8(a.start_date_local, 10)
+            sport: a.sport_type.clone()
+            name: a.name.clone()
+            miles: ada.strava.fmt_tenths(ada.strava.meters_to_miles(a.distance_m))
+            feet: ada.strava.meters_to_feet(a.elevation_m)
+            time: ada.strava.format_duration_hm(a.moving_sec)
+            watts: a.avg_watts.to_i64()
+            hr: a.avg_hr.to_i64()
+            gear: gname.clone()
+        })
+    }
+
+    // 3. Digests
+    ov.digests = collect_digests(cfg)
+
+    // 4. Mail archived audit log (work + personal)
+    let mdb = ada.mail.open_mail_db(cfg.db_path())?
+    let w_acts = ada.mail.mail_db_recent_actions(mut mdb, "work", 25) catch { _ => [] }
+    let p_acts = ada.mail.mail_db_recent_actions(mut mdb, "personal", 25) catch { _ => [] }
+    bsqlite.Database.close(move mdb)
+
+    let merged: Vec<ApiMailAction> = []
+    for a in w_acts {
+        if a.action != "archive" { continue }
+        merged.push(ApiMailAction {
+            id: a.id
+            account: "work"
+            from: a.from_email.clone()
+            subject: a.subject.clone()
+            category: a.category.clone()
+            acted_at: ada.auto.clip_utf8(a.acted_at.replace("T", " "), 16)
+            undone: !a.undone_at.is_empty()
+        })
+    }
+    for a in p_acts {
+        if a.action != "archive" { continue }
+        merged.push(ApiMailAction {
+            id: a.id
+            account: "personal"
+            from: a.from_email.clone()
+            subject: a.subject.clone()
+            category: a.category.clone()
+            acted_at: ada.auto.clip_utf8(a.acted_at.replace("T", " "), 16)
+            undone: !a.undone_at.is_empty()
+        })
+    }
+    // Sort newest first by acted_at desc.
+    for a in 0..merged.len() {
+        for b in (a + 1)..merged.len() {
+            if merged[b].acted_at > merged[a].acted_at {
+                let tmp = merged[a].clone()
+                merged[a] = merged[b].clone()
+                merged[b] = move tmp
+            }
+        }
+    }
+    let mcap = if merged.len() < 30 { merged.len() } else { 30 }
+    for i in 0..mcap {
+        ov.mail_log.push(merged[i].clone())
+    }
+
+    // 5. Today's work Google Calendar meetings (best-effort; never breaks overview if offline)
+    if (try ada.mail.load_mail_account(cfg, "work")) is .Ok(wacc) {
+        if wacc.calendar_enabled {
+            if (try ada.mail.fetch_upcoming_events(cfg, wacc, 24)) is .Ok(evs) {
+                for ev in evs {
+                    ov.meetings.push(ApiMeeting {
+                        summary: ev.summary.clone()
+                        start_time: ada.auto.clip_utf8(ev.start_time, 16)
+                        end_time: ada.auto.clip_utf8(ev.end_time, 16)
+                        meeting_link: ev.meeting_link.clone()
+                        attendees: std.text.join(ev.attendees, ", ")
+                    })
+                }
+            }
+        }
+    }
+
+    ov
+}
+
+/// Restore one archived message back to INBOX for either `work` (Gmail API) or `personal` (IMAPS).
+pub fn undo_mail_action(
+    cfg: ada.auto.AppConfig,
+    account_id: str,
+    action_id: i64,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ada.auto.AdaError } {
+    let acc = ada.mail.load_mail_account(cfg, account_id)?
+    let db = ada.mail.open_mail_db(cfg.db_path())?
+    defer bsqlite.Database.close(move db)
+
+    let .Some(rec) = ada.mail.mail_db_get_action(mut db, acc.id, action_id)? else {
+        fail .Config { message: "action #$action_id not found for '${acc.id}'" }
+    }
+    if rec.action != "archive" {
+        fail .Config { message: "action #$action_id was '${rec.action}', not an archive" }
+    }
+    if !rec.undone_at.is_empty() {
+        return "Already restored to INBOX"
+    }
+    if acc.backend == "gmail_api" {
+        let token = ada.mail.google_get_access_token(cfg, acc)?
+        let _ = ada.mail.gmail_unarchive_msg_id(cfg, token, rec.gm_msgid)?
+    } else {
+        let imap = ada.mail.ImapClient.connect(acc)?
+        let ok = imap.unarchive_by_gm_msgid(acc.all_mail_mailbox, rec.gm_msgid) catch {
+            e => {
+                ada.mail.ImapClient.close(move imap)
+                fail e
+            }
+        }
+        ada.mail.ImapClient.close(move imap)
+        if !ok {
+            fail .Runtime { message: "could not find message in ${acc.all_mail_mailbox}" }
+        }
+    }
+    ada.mail.mail_db_mark_action_undone(mut db, action_id)?
+    "Restored '${ada.auto.clip_utf8(rec.subject, 50)}' to INBOX"
+}

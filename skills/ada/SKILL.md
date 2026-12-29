@@ -178,7 +178,15 @@ ada strava sync-timer                  # install/enable 6-hour systemd --user sy
 ```
 Synced Strava activities automatically appear in `ada review` and the Sunday Weekly Agency Mirror.
 
-### 6. Timers, Status & Logs
+### 6. Pure-Blood Mobile PWA (`ada serve` + `web/`)
+```bash
+sh ~/Projects/ada/web/build.sh                  # build wasm32 PWA -> ~/.local/share/ada/web/
+ada serve --port 8910                           # run loopback HTTP + JSON API server
+ada serve install-service --port 8910           # enable persistent systemd --user `ada-web.service`
+tailscale serve --bg http://127.0.0.1:8910      # expose privately over HTTPS on Tailnet
+```
+
+### 7. Timers, Status & Logs
 ```bash
 ada auto list
 ada auto status
