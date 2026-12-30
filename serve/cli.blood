@@ -19,18 +19,35 @@ priv fn default_web_dir() -> str needs { std.sys.Env, std.sys.Fs } {
     installed
 }
 
+priv fn parse_ipv4_u32(host: str) -> Option<u32> {
+    let h = host.trim()
+    if h == "0.0.0.0" || h == "*" { return .Some(http.ANY_ADDR) }
+    if h == "127.0.0.1" || h == "localhost" { return .Some(http.LOOPBACK) }
+    let parts = h.split(".")
+    if parts.len() != 4 { return .None }
+    let out: u32 = 0u32
+    for p in parts {
+        let parsed: Option<u64> = try std.num.parse_u64(p.trim())
+        let .Some(v) = parsed else { return .None }
+        if v > 255 { return .None }
+        out = (out << 8) | v.to_u32()
+    }
+    .Some(out)
+}
+
 priv fn print_serve_usage() needs { std.sys.Stdio } {
     println_out("""
 Usage: ada serve [options]
-       ada serve install-service [--port 8910] [--web-dir DIR]
+       ada serve install-service [--host 127.0.0.1] [--port 8910] [--web-dir DIR]
 
 Options:
-  --port PORT       Loopback port to bind on 127.0.0.1 (default: 8910)
+  --host IP         IPv4 bind address (default: 127.0.0.1; use 0.0.0.0 or Tailscale IP for direct tailnet access)
+  --port PORT       TCP port to bind (default: 8910)
   --web-dir DIR     Directory containing built PWA assets (index.html, assets/ada-app.wasm)
 
 Examples:
-  ada serve --port 8910
-  ada serve install-service --port 8910
+  ada serve --host 0.0.0.0 --port 8910
+  ada serve install-service --host 0.0.0.0 --port 8910
   tailscale serve --bg http://127.0.0.1:8910
 """)
 }
@@ -46,11 +63,17 @@ pub fn dispatch_serve_cli(
     let install_svc: bool = !args.is_empty() && args[0] == "install-service"
     let start_i: u64 = if install_svc { 1 } else { 0 }
 
+    let host: str = "127.0.0.1"
     let port: u16 = DEFAULT_WEB_PORT
     let web_dir = default_web_dir()
     let i = start_i
     while i < args.len() {
         let a = args[i]
+        if a == "--host" && i + 1 < args.len() {
+            host = args[i + 1].clone()
+            i += 2
+            continue
+        }
         if a == "--port" && i + 1 < args.len() {
             let parsed: Option<u64> = try std.num.parse_u64(args[i + 1])
             if parsed is .Some(p) && p > 0 && p < 65536 {
@@ -67,17 +90,21 @@ pub fn dispatch_serve_cli(
         i += 1
     }
 
-    if install_svc {
-        return install_web_systemd_service(port, web_dir)?
+    let .Some(bind_addr) = parse_ipv4_u32(host) else {
+        fail .Config { message: "invalid --host IPv4 address: '$host'" }
     }
 
-    let listener = http.listen_on(http.LOOPBACK, port) catch {
-        _ => fail .Runtime { message: "failed binding HTTP server on 127.0.0.1:$port" }
+    if install_svc {
+        return install_web_systemd_service(host, port, web_dir)?
+    }
+
+    let listener = http.listen_on(bind_addr, port) catch {
+        _ => fail .Runtime { message: "failed binding HTTP server on $host:$port" }
     }
     defer std.sys.Fs.close_quiet(move listener)
-    println_out("Ada PWA server listening on http://127.0.0.1:$port (web_dir=$web_dir)")
+    println_out("Ada PWA server listening on http://$host:$port (web_dir=$web_dir)")
     provide { AdaWebApp(cfg, web_dir) } {
-        http.serve_on(listener, http.ServeOptions { addr: http.LOOPBACK, max_conns: 64 }, { _ => .Continue }) catch {
+        http.serve_on(listener, http.ServeOptions { addr: bind_addr, max_conns: 64 }, { _ => .Continue }) catch {
             _ => fail .Runtime { message: "HTTP server exited with error" }
         }
     }
@@ -85,6 +112,7 @@ pub fn dispatch_serve_cli(
 }
 
 priv fn install_web_systemd_service(
+    host: str,
     port: u16,
     web_dir: str,
 ) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { ada.auto.AdaError } {
@@ -98,12 +126,12 @@ priv fn install_web_systemd_service(
     let svc = """
 # Managed by Ada — do not edit manually.
 [Unit]
-Description=Ada Personal PWA Web Server (127.0.0.1:$port)
+Description=Ada Personal PWA Web Server ($host:$port)
 After=network-online.target
 
 [Service]
 Type=simple
-ExecStart=$ada_bin serve --port $port --web-dir $web_dir
+ExecStart=$ada_bin serve --host $host --port $port --web-dir $web_dir
 Restart=on-failure
 RestartSec=3
 Environment=PATH=$home/.local/bin:/usr/local/bin:/usr/bin:/bin
@@ -133,7 +161,7 @@ WantedBy=default.target
         std.sys.arg(mut r3, "ada-web.service")
         let _ = try std.sys.Process.run_status(r3)
     }
-    println_out("Enabled and started ada-web.service on http://127.0.0.1:$port (web_dir=$web_dir).")
+    println_out("Enabled and started ada-web.service on http://$host:$port (web_dir=$web_dir).")
     println_out("Expose privately to your Tailnet over HTTPS with:")
     println_out("  tailscale serve --bg http://127.0.0.1:$port")
     0
