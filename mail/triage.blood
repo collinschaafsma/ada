@@ -358,7 +358,7 @@ pub fn analyze_top_senders(
         }
 
         let dutch_note = if acc.block_dutch {
-            "IMPORTANT: The user gets many misdirected Dutch-language emails (they are not Dutch / do not want Dutch mail). Classify any Dutch-language sender as action=\"archive\", category=\"dutch\"."
+            "IMPORTANT: The user only reads English and gets many misdirected non-English emails (Dutch, Polish, German, etc.). Classify any non-English sender as action=\"archive\", category=\"dutch\"."
         } else {
             ""
         }
@@ -797,14 +797,14 @@ priv fn classify_batch_with_agy(
     }
 
     let dutch_rule = if acc.block_dutch {
-        "- Any email written in Dutch (misdirected to this address) MUST be action=\"archive\", category=\"dutch\", learn_sender=true."
+        "- Any email written in a non-English language (Dutch, Polish, German, French, etc. — misdirected foreign mail) MUST be action=\"archive\", category=\"dutch\", learn_sender=true."
     } else {
         ""
     }
     let receipt_rule = if !acc.receipts_label.is_empty() {
         "- Business/SaaS receipts, paid invoices, payment confirmations, and billing statements (e.g. Firecrawl, Exa, Google, Vercel, Stripe, AWS, Anthropic, etc.) MUST be action=\"archive\", category=\"receipt\" (Ada will archive AND apply the '${acc.receipts_label}' label). EXCEPTION: failed payments, overdue/declined cards, or suspended account alerts MUST be action=\"keep\", category=\"important\"."
     } else {
-        ""
+        "- Routine automated financial/account notifications (\"statement is ready\", \"payment received\", \"autopay scheduled\", account contribution promos, credit/card marketing) MUST be action=\"archive\", category=\"notification\" (set learn_sender=true if the sender only sends routine alerts/promos). EXCEPTION: fraud/security alerts, failed/declined payments, past-due notices, OTP/2FA login codes, or direct emails from a real human MUST be action=\"keep\"."
     }
     let mode_header = if acc.work_mode {
         "You are Ada, triaging a startup CTO's WORK inbox. Be EXTRA conservative: NEVER archive emails from co-founders, customers, prospects, investors, candidates, vendors discussing work, legal/accounting, GitHub/Linear/cloud outage alerts, failed payments, calendar invites, or any real human conversation. Only archive unambiguous receipts/invoices (labeled Receipts), cold sales spam, generic SaaS marketing blasts, and promotional newsletters."
@@ -816,8 +816,8 @@ priv fn classify_batch_with_agy(
 $mode_header
 
 Rules:
-- "keep": real human writing to me directly, personal/work replies/threads, security alerts/2FA/OTP/magic-link login emails, failed payments/expiring cards, banking/tax/medical/legal/travel confirmations, or anything requiring my personal action.
-- "archive": marketing, ads, promos, newsletters, automated app notifications, social media digests, cold sales outreach, and routine receipts (if specified below).
+- "keep": real human writing to me directly, personal/work replies/threads, security/fraud alerts, 2FA/OTP/magic-link login emails, failed/declined payments or past-due notices, tax/medical/legal/equity notices requiring action, travel itineraries, or anything requiring my personal action.
+- "archive": marketing, ads, promos, newsletters/Substacks, routine \"statement ready\" / \"payment received\" / autopay pings, automated app notifications, social media digests, cold sales outreach, and routine receipts (if specified below).
 $receipt_rule
 $dutch_rule
 - "unsure": if there is ANY real doubt whether a human or important service needs my attention, use "unsure" (fail-safe: stays in Inbox!).
