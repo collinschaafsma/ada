@@ -237,8 +237,11 @@ pub fn handle_ada_http(
         31u32 => serve_static_asset(web_dir, "sw.js", "application/javascript; charset=utf-8", "no-cache")
         32u32 => serve_static_asset(web_dir, "icon.svg", "image/svg+xml", "public, max-age=86400")
         33u32 => serve_static_asset(web_dir, "assets/ada-app.wasm", "application/wasm", "no-cache")
-        34u32 => serve_static_asset(web_dir, "assets/blood-dom.min.js", "application/javascript; charset=utf-8", "public, max-age=3600")
+        34u32 => serve_static_asset(web_dir, "assets/blood-boot.min.js", "application/javascript; charset=utf-8", "public, max-age=3600")
         35u32 => serve_static_asset(web_dir, "assets/styles.css", "text/css; charset=utf-8", "no-cache")
+        36u32 => serve_static_asset(web_dir, "assets/blood-net.min.js", "application/javascript; charset=utf-8", "public, max-age=3600")
+        37u32 => serve_static_asset(web_dir, "assets/blood-host.min.js", "application/javascript; charset=utf-8", "public, max-age=3600")
+        38u32 => serve_static_asset(web_dir, "assets/blood-motion.min.js", "application/javascript; charset=utf-8", "public, max-age=3600")
         _ => http.Response.text(404u16, "Not found\n")
     }
 }
@@ -265,8 +268,11 @@ pub layer AdaWebApp(cfg: ada.auto.AppConfig, web_dir: str): http.App needs { std
         b.add(.Get, "/sw.js", 31u32)?
         b.add(.Get, "/icon.svg", 32u32)?
         b.add(.Get, "/assets/ada-app.wasm", 33u32)?
-        b.add(.Get, "/assets/blood-dom.min.js", 34u32)?
+        b.add(.Get, "/assets/blood-boot.min.js", 34u32)?
         b.add(.Get, "/assets/styles.css", 35u32)?
+        b.add(.Get, "/assets/blood-net.min.js", 36u32)?
+        b.add(.Get, "/assets/blood-host.min.js", 37u32)?
+        b.add(.Get, "/assets/blood-motion.min.js", 38u32)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {

@@ -1,24 +1,24 @@
 namespace ada_web
 
-@derive(Copy, Eq, Show)
 pub enum Msg {
     GoTab(Tab)
+    Routed(Tab)
     Refresh
     DismissNotice
     // Quick capture
-    CapInput
-    CapKindPick
-    CapSubmit
+    CapInput(str)
+    CapKindPick(str)
+    CapSubmit(web.Form)
     CapDone(i64)
     CapFilterSet(CapFilter)
     // Goals
-    GoalInput
-    GoalAreaPick
-    GoalSubmit
+    GoalInput(str)
+    GoalAreaPick(str)
+    GoalSubmit(web.Form)
     GoalDone(i64)
     // Learning queue
-    LearnInput
-    LearnSubmit
+    LearnInput(str)
+    LearnSubmit(web.Form)
     LearnDone(i64)
     // Brief reader
     OpenBrief(u64)
@@ -34,37 +34,44 @@ pub enum Msg {
     MailFilterWork
     MailFilterPersonal
     MailUndo(u64)
+    // Network replies
+    GotOverview(Result<web.Response, web.NetError>)
+    GotDigest(Result<web.Response, web.NetError>)
+    GotAction(Result<web.Response, web.NetError>)
 }
 
-pub fn init(mut s: State, mut cmds: web.Cmds<Msg>) {
-    cmds.subscribe(1u32, "popstate")
-    cmds.set_title(tab_title(s.tab))
-    fetch_overview(mut s, mut cmds)
+pub fn init(move p: Props) -> State {
+    State.from_props(p)
 }
 
-priv fn alloc_req(mut s: State) -> u32 {
-    let id = s.next_req
-    s.next_req += 1u32
-    id
+pub fn on_mount(mut s: State, _env: web.Env, mut c: web.Cmds<Msg>) {
+    c.set_title(tab_title(s.tab))
+    fetch_overview(mut s, mut c)
 }
 
-priv fn fetch_overview(mut s: State, mut cmds: web.Cmds<Msg>) {
+pub fn listen(s: State, mut sub: web.Subs<Msg>) {
+    sub.route<Tab, Msg> { move t => .Routed(t) }
+    if s.req_overview is .Some(id) {
+        sub.response(id) { move res => .GotOverview(move res) }
+    }
+    if s.req_digest is .Some(id) {
+        sub.response(id) { move res => .GotDigest(move res) }
+    }
+    if s.req_action is .Some(id) {
+        sub.response(id) { move res => .GotAction(move res) }
+    }
+}
+
+priv fn fetch_overview(mut s: State, mut c: web.Cmds<Msg>) {
     s.loading = true
     s.load_error = ""
-    let rid = alloc_req(mut s)
-    s.req_overview = rid
-    let req = web.FetchReq.new("GET", "/api/overview")
-    cmds.fetch(rid, req)
+    s.req_overview = .Some(c.fetch(web.Request.get("/api/overview")))
 }
 
-priv fn post_json(mut s: State, mut cmds: web.Cmds<Msg>, url: str, body: str) {
+priv fn post_json(mut s: State, mut c: web.Cmds<Msg>, url: str, body: str) {
     s.busy = true
-    let rid = alloc_req(mut s)
-    s.req_action = rid
-    let req = web.FetchReq.new("POST", url)
-    req.header("Content-Type", "application/json")
-    req.body = body.clone()
-    cmds.fetch(rid, req)
+    let req = web.Request.post(url, .Json(body.clone()))
+    s.req_action = .Some(c.fetch(move req))
 }
 
 priv fn url_encode_simple(s: str) -> str {
@@ -86,206 +93,182 @@ priv fn url_encode_simple(s: str) -> str {
     out.to_str() ?? s.clone()
 }
 
-pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -> bool {
-    match msg {
+priv fn describe_net_err(e: web.NetError) -> str {
+    match e {
+        .Status(code, _) => "HTTP $code"
+        .Offline => "offline"
+        .Timeout => "timeout"
+        .Aborted => "aborted"
+        _ => "network error"
+    }
+}
+
+pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
+    match move msg {
         .GoTab(to) => {
             s.tab = to
             s.open_brief_html = ""
             s.open_brief_title = ""
-            cmds.set_title(tab_title(to))
-            cmds.push_state(tab_path(to))
-            cmds.scroll_to_y(0i32)
-            true
+            c.set_title(tab_title(to))
+            c.navigate(tab_path(to))
+            c.scroll_to(0.0, 0.0)
+        }
+        .Routed(to) => {
+            s.tab = to
+            s.open_brief_html = ""
+            s.open_brief_title = ""
+            c.set_title(tab_title(to))
         }
         .Refresh => {
             s.notice = ""
-            fetch_overview(mut s, mut cmds)
-            true
+            fetch_overview(mut s, mut c)
         }
         .DismissNotice => {
             s.notice = ""
-            true
         }
-        .CapInput => {
-            s.draft_cap = ev.value.clone()
-            true
+        .CapInput(val) => {
+            s.draft_cap = move val
         }
-        .CapKindPick => {
-            s.draft_cap_kind = ev.value.clone()
-            true
+        .CapKindPick(val) => {
+            s.draft_cap_kind = move val
         }
-        .CapSubmit => {
-            cmds.prevent_default()
+        .CapSubmit(_form) => {
             let txt = s.draft_cap.trim()
-            if txt.is_empty() { return false }
+            if txt.is_empty() { return }
             let kind = if s.draft_cap_kind.is_empty() { "auto" } else { s.draft_cap_kind.clone() }
             let body = "{\"text\":${std.json.encode(txt)},\"kind\":${std.json.encode(kind)}}"
             s.draft_cap = ""
-            s.notice = "Saving capture..."
-            post_json(mut s, mut cmds, "/api/captures", body)
-            true
+            s.notice = "Saving capture…"
+            post_json(mut s, mut c, "/api/captures", body)
         }
         .CapDone(id) => {
-            s.notice = "Marking #$id done..."
-            post_json(mut s, mut cmds, "/api/captures/done", "{\"id\":$id}")
-            true
+            s.notice = "Marking #$id done…"
+            post_json(mut s, mut c, "/api/captures/done", "{\"id\":$id}")
         }
         .CapFilterSet(f) => {
             s.cap_filter = f
-            true
         }
-        .GoalInput => {
-            s.draft_goal = ev.value.clone()
-            true
+        .GoalInput(val) => {
+            s.draft_goal = move val
         }
-        .GoalAreaPick => {
-            s.draft_goal_area = ev.value.clone()
-            true
+        .GoalAreaPick(val) => {
+            s.draft_goal_area = move val
         }
-        .GoalSubmit => {
-            cmds.prevent_default()
+        .GoalSubmit(_form) => {
             let title = s.draft_goal.trim()
-            if title.is_empty() { return false }
+            if title.is_empty() { return }
             let area = if s.draft_goal_area.is_empty() { "company" } else { s.draft_goal_area.clone() }
             let body = "{\"title\":${std.json.encode(title)},\"area\":${std.json.encode(area)},\"target\":\"\"}"
             s.draft_goal = ""
-            s.notice = "Adding goal..."
-            post_json(mut s, mut cmds, "/api/goals", body)
-            true
+            s.notice = "Adding goal…"
+            post_json(mut s, mut c, "/api/goals", body)
         }
         .GoalDone(id) => {
-            s.notice = "Completing goal #$id..."
-            post_json(mut s, mut cmds, "/api/goals/done", "{\"id\":$id}")
-            true
+            s.notice = "Completing goal #$id…"
+            post_json(mut s, mut c, "/api/goals/done", "{\"id\":$id}")
         }
-        .LearnInput => {
-            s.draft_learn = ev.value.clone()
-            true
+        .LearnInput(val) => {
+            s.draft_learn = move val
         }
-        .LearnSubmit => {
-            cmds.prevent_default()
+        .LearnSubmit(_form) => {
             let title = s.draft_learn.trim()
-            if title.is_empty() { return false }
+            if title.is_empty() { return }
             let body = "{\"title\":${std.json.encode(title)},\"topic\":\"\"}"
             s.draft_learn = ""
-            s.notice = "Adding to learning queue..."
-            post_json(mut s, mut cmds, "/api/learn", body)
-            true
+            s.notice = "Adding to learning queue…"
+            post_json(mut s, mut c, "/api/learn", body)
         }
         .LearnDone(id) => {
-            s.notice = "Marking studied..."
-            post_json(mut s, mut cmds, "/api/learn/done", "{\"id\":$id}")
-            true
+            s.notice = "Marking studied…"
+            post_json(mut s, mut c, "/api/learn/done", "{\"id\":$id}")
         }
         .OpenBrief(idx) => {
-            if idx >= s.data.digests.len() { return false }
+            if idx >= s.data.digests.len() { return }
             let d = s.data.digests[idx]
             s.tab = .Briefs
             s.open_brief_title = d.job_name.clone()
             s.open_brief_date = d.date.clone()
             s.open_brief_html = ""
             s.brief_loading = true
-            let rid = alloc_req(mut s)
-            s.req_digest = rid
             let url = "/api/digest?job=${url_encode_simple(d.job_id)}&file=${url_encode_simple(d.file)}"
-            let req = web.FetchReq.new("GET", url)
-            cmds.fetch(rid, req)
-            cmds.scroll_to_y(0i32)
-            true
+            s.req_digest = .Some(c.fetch(web.Request.get(url)))
+            c.scroll_to(0.0, 0.0)
         }
         .CloseBrief => {
             s.open_brief_html = ""
             s.open_brief_title = ""
             s.brief_loading = false
-            cmds.scroll_to_y(0i32)
-            true
+            c.scroll_to(0.0, 0.0)
         }
-        .BriefFilterAll => { s.brief_filter = "all"; true }
-        .BriefFilterAi => { s.brief_filter = "ai"; true }
-        .BriefFilterWork => { s.brief_filter = "work"; true }
-        .BriefFilterLife => { s.brief_filter = "life"; true }
+        .BriefFilterAll => { s.brief_filter = "all" }
+        .BriefFilterAi => { s.brief_filter = "ai" }
+        .BriefFilterWork => { s.brief_filter = "work" }
+        .BriefFilterLife => { s.brief_filter = "life" }
         .StravaSync => {
-            s.notice = "Syncing Strava rides & bikes..."
-            post_json(mut s, mut cmds, "/api/strava/sync", "{}")
-            true
+            s.notice = "Syncing Strava rides & bikes…"
+            post_json(mut s, mut c, "/api/strava/sync", "{}")
         }
-        .MailFilterAll => { s.mail_filter = "all"; true }
-        .MailFilterWork => { s.mail_filter = "work"; true }
-        .MailFilterPersonal => { s.mail_filter = "personal"; true }
+        .MailFilterAll => { s.mail_filter = "all" }
+        .MailFilterWork => { s.mail_filter = "work" }
+        .MailFilterPersonal => { s.mail_filter = "personal" }
         .MailUndo(idx) => {
-            if idx >= s.data.mail_log.len() { return false }
+            if idx >= s.data.mail_log.len() { return }
             let m = s.data.mail_log[idx]
-            if m.undone { return false }
-            s.notice = "Restoring email to INBOX..."
+            if m.undone { return }
+            s.notice = "Restoring email to INBOX…"
             let body = "{\"account\":${std.json.encode(m.account)},\"id\":${m.id}}"
-            post_json(mut s, mut cmds, "/api/mail/undo", body)
-            true
+            post_json(mut s, mut c, "/api/mail/undo", body)
         }
-    }
-}
-
-pub fn notify(mut s: State, ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> bool {
-    match ev {
-        .FetchOk(id, reply) if id == s.req_overview => {
+        .GotOverview(res) => {
             s.loading = false
-            if reply.status != 200u32 {
-                s.load_error = "Server returned HTTP ${reply.status}"
-                return true
-            }
-            if parse_overview(reply.body) is .Some(ov) {
-                s.data = move ov
-                s.load_error = ""
-            } else {
-                s.load_error = "Could not parse Ada overview JSON"
-            }
-            true
-        }
-        .FetchErr(id, why) if id == s.req_overview => {
-            s.loading = false
-            s.load_error = "Connection error: $why"
-            true
-        }
-        .FetchOk(id, reply) if id == s.req_digest => {
-            s.brief_loading = false
-            if reply.status == 200u32 {
-                if parse_digest_detail(reply.body) is .Some(det) {
-                    s.open_brief_html = det.html
-                } else {
-                    s.open_brief_html = "<p>Failed to decode brief.</p>"
+            s.req_overview = .None
+            match move res {
+                .Ok(reply) => {
+                    if parse_overview(reply.text()) is .Some(ov) {
+                        s.data = move ov
+                        s.load_error = ""
+                    } else {
+                        s.load_error = "Could not parse Ada overview JSON"
+                    }
                 }
-            } else {
-                s.open_brief_html = "<p>Could not load brief (HTTP ${reply.status}).</p>"
+                .Err(e) => {
+                    s.load_error = "Connection error: ${describe_net_err(e)}"
+                }
             }
-            true
         }
-        .FetchErr(id, why) if id == s.req_digest => {
+        .GotDigest(res) => {
             s.brief_loading = false
-            s.open_brief_html = "<p>Network error loading brief: $why</p>"
-            true
-        }
-        .FetchOk(id, reply) if id == s.req_action => {
-            s.busy = false
-            let parsed = std.json.decode<ActionResp>(reply.body) catch { _ => ActionResp {} }
-            if reply.status == 200u32 && parsed.ok {
-                s.notice = if !parsed.message.is_empty() { parsed.message } else { "Saved" }
-                fetch_overview(mut s, mut cmds)
-            } else {
-                s.notice = if !parsed.error.is_empty() { "Error: ${parsed.error}" } else { "Action failed (${reply.status})" }
+            s.req_digest = .None
+            match move res {
+                .Ok(reply) => {
+                    if parse_digest_detail(reply.text()) is .Some(det) {
+                        s.open_brief_html = det.html
+                    } else {
+                        s.open_brief_html = "<p>Failed to decode brief.</p>"
+                    }
+                }
+                .Err(e) => {
+                    s.open_brief_html = "<p>Could not load brief (${describe_net_err(e)}).</p>"
+                }
             }
-            true
         }
-        .FetchErr(id, why) if id == s.req_action => {
+        .GotAction(res) => {
             s.busy = false
-            s.notice = "Network error: $why"
-            true
+            s.req_action = .None
+            match move res {
+                .Ok(reply) => {
+                    let parsed = std.json.decode<ActionResp>(reply.text()) catch { _ => ActionResp {} }
+                    if parsed.ok {
+                        s.notice = if !parsed.message.is_empty() { parsed.message } else { "Saved" }
+                        fetch_overview(mut s, mut c)
+                    } else {
+                        s.notice = if !parsed.error.is_empty() { "Error: ${parsed.error}" } else { "Action failed" }
+                    }
+                }
+                .Err(e) => {
+                    s.notice = "Error: ${describe_net_err(e)}"
+                }
+            }
         }
-        .PopState(target) => {
-            s.tab = tab_from_path(target)
-            s.open_brief_html = ""
-            s.open_brief_title = ""
-            cmds.set_title(tab_title(s.tab))
-            true
-        }
-        _ => false,
     }
 }

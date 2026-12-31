@@ -16,12 +16,13 @@ test "Ada PWA routes, JSON overview decode, and view render" {
     assert ov.goals.len() == 1
     assert ov.strava.days7_miles == "26.2"
 
-    let s = State.open("/")
-    s.data = move ov
-    s.loading = false
-    let v = web.View.new<Msg>()
-    draw(s, mut v)
-    let html = v.render_html(.Static)
+    let t = web.TestApp.new(app(), Props { path: "/" }) catch {
+        _ => { assert false; return }
+    }
+    let reqs = t.pending_fetches()
+    assert reqs.len() == 1
+    t.reply_text(reqs[0].0, 200u16, sample)
+    let html = t.render_html()
     assert html.contains("Zwift ride")
     assert html.contains("26.2 mi")
 }

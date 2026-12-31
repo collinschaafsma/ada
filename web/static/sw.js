@@ -1,5 +1,15 @@
-const CACHE = "ada-pwa-v1";
-const SHELL = ["/", "/manifest.json", "/icon.svg", "/assets/styles.css", "/assets/blood-dom.min.js", "/assets/ada-app.wasm"];
+const CACHE = "ada-pwa-v2";
+const SHELL = [
+  "/",
+  "/manifest.json",
+  "/icon.svg",
+  "/assets/styles.css",
+  "/assets/blood-boot.min.js",
+  "/assets/blood-net.min.js",
+  "/assets/blood-host.min.js",
+  "/assets/blood-motion.min.js",
+  "/assets/ada-app.wasm",
+];
 
 self.addEventListener("install", (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));

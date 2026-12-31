@@ -12,13 +12,17 @@ if [ ! -d .blood-web/pkg/web ]; then
   git clone --depth 1 "$BLOOD_WEB_REPO" .blood-web
 fi
 
+"$BLOOD_BIN" pkg lock
 "$BLOOD_BIN" check --all-errors
 "$BLOOD_BIN" test --engine native app/app_tests.blood
 
 mkdir -p target dist/assets
-"$BLOOD_BIN" build ada_web.root -o dist/assets/ada-app.wasm --emit cdylib --target wasm32-unknown-unknown --opt z
+"$BLOOD_BIN" build ada_web.bw_call -o dist/assets/ada-app.wasm --emit cdylib --target wasm32-unknown-unknown --opt z
 
-cp .blood-web/js/blood-dom.min.js dist/assets/blood-dom.min.js
+cp .blood-web/js/blood-boot.min.js dist/assets/blood-boot.min.js
+cp .blood-web/js/blood-net.min.js dist/assets/blood-net.min.js
+cp .blood-web/js/blood-host.min.js dist/assets/blood-host.min.js
+cp .blood-web/js/blood-motion.min.js dist/assets/blood-motion.min.js
 cp static/styles.css dist/assets/styles.css
 cp static/index.html dist/index.html
 cp static/manifest.json dist/manifest.json

@@ -22,7 +22,7 @@ Ada (`~/.local/bin/ada`) is a native Blood binary (`~/Projects/ada`) backed by S
 
 ## Key Paths
 
-- **Source repo**: `~/Projects/ada/` (Blood `v0.0.25`; compiler at `~/.blood/bin/blood`)
+- **Source repo**: `~/Projects/ada/` (Blood `v0.0.28`; compiler at `~/.blood/bin/blood`)
 - **Installed binary**: `~/.local/bin/ada`
 - **Config**:
   - `~/.config/ada/config.toml` — shared SMTP, Chromium, and `agy` defaults
@@ -207,7 +207,7 @@ ada mail sync
 When adding a new automation job or Ada subsystem:
 1. **New timed automation**: add `~/.config/ada/automations/jobs/<id>.toml` (fetch types: `x_browser`, `ai_research`, `rss`, `command`, `none`; deliver types: `email`, `notify`, `file`, `command`) and run `ada auto sync`.
 2. **New Blood code** in `~/Projects/ada/`:
-   - Follow the Blood v0.0.25 skill at `~/.blood/toolchains/v0.0.25/share/skill/SKILL.md`.
+   - Follow the Blood v0.0.28 skill at `~/.blood/toolchains/v0.0.28/share/skill/SKILL.md`.
    - Rebuild & install:
      ```bash
      cd ~/Projects/ada

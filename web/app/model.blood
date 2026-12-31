@@ -1,12 +1,27 @@
 namespace ada_web
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show, Default, web.Wire)
+pub struct Props {
+    pub path: str = "/"
+}
+
+@derive(Copy, Eq, Show, Default, web.Wire)
 pub enum Tab {
+    @std.Default(default)
     Today
     Briefs
     Tasks
     Fitness
     Mail
+}
+
+impl web.Route for Tab {
+    fn parse(path: str) -> Option<Self> {
+        .Some(tab_from_path(path))
+    }
+    fn href(t: Self) -> str {
+        tab_path(t)
+    }
 }
 
 pub fn tab_path(t: Tab) -> str {
@@ -38,8 +53,9 @@ pub fn tab_from_path(raw: str) -> Tab {
     .Today
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, Default, web.Wire)
 pub enum CapFilter {
+    @std.Default(default)
     All
     Bfs
     Errand
@@ -57,7 +73,7 @@ pub fn filter_matches(f: CapFilter, kind: str) -> bool {
     }
 }
 
-@derive(std.Json)
+@derive(std.Json, web.Wire)
 pub struct CaptureRow {
     pub id: i64 = 0
     pub text: str = ""
@@ -65,7 +81,7 @@ pub struct CaptureRow {
     pub created_at: str = ""
 }
 
-@derive(std.Json)
+@derive(std.Json, web.Wire)
 pub struct GoalRow {
     pub id: i64 = 0
     pub title: str = ""
@@ -73,7 +89,7 @@ pub struct GoalRow {
     pub target: str = ""
 }
 
-@derive(std.Json)
+@derive(std.Json, web.Wire)
 pub struct LearnRow {
     pub id: i64 = 0
     pub title: str = ""
@@ -81,7 +97,7 @@ pub struct LearnRow {
     pub topic: str = ""
 }
 
-@derive(std.Json)
+@derive(std.Json, web.Wire)
 pub struct MeetingRow {
     pub summary: str = ""
     pub start_time: str = ""
@@ -90,7 +106,7 @@ pub struct MeetingRow {
     pub attendees: str = ""
 }
 
-@derive(std.Json)
+@derive(std.Json, web.Wire)
 pub struct StravaActRow {
     pub id: i64 = 0
     pub date: str = ""
@@ -104,7 +120,7 @@ pub struct StravaActRow {
     pub gear: str = ""
 }
 
-@derive(std.Json)
+@derive(std.Json, web.Wire)
 pub struct StravaGearRow {
     pub name: str = ""
     pub gear_type: str = "bike"
@@ -112,7 +128,7 @@ pub struct StravaGearRow {
     pub primary: bool = false
 }
 
-@derive(std.Json)
+@derive(std.Json, web.Wire)
 pub struct StravaSummary {
     pub days7_count: i64 = 0
     pub days7_miles: str = "0.0"
@@ -126,7 +142,7 @@ pub struct StravaSummary {
     pub gear: Vec<StravaGearRow> = []
 }
 
-@derive(std.Json)
+@derive(std.Json, web.Wire)
 pub struct DigestRow {
     pub job_id: str = ""
     pub job_name: str = ""
@@ -135,7 +151,7 @@ pub struct DigestRow {
     pub preview: str = ""
 }
 
-@derive(std.Json)
+@derive(std.Json, web.Wire)
 pub struct MailLogRow {
     pub id: i64 = 0
     pub account: str = ""
@@ -146,7 +162,7 @@ pub struct MailLogRow {
     pub undone: bool = false
 }
 
-@derive(std.Json)
+@derive(std.Json, web.Wire)
 pub struct OverviewPayload {
     pub generated_at: str = ""
     pub captures: Vec<CaptureRow> = []
@@ -173,6 +189,7 @@ pub struct ActionResp {
     pub error: str = ""
 }
 
+@derive(web.Wire)
 pub struct State {
     pub tab: Tab = .Today
     pub loading: bool = true
@@ -197,16 +214,15 @@ pub struct State {
     pub draft_learn: str = ""
     pub mail_filter: str = "all"
 
-    // In-flight request IDs
-    pub next_req: u32 = 1u32
-    pub req_overview: u32 = 0u32
-    pub req_digest: u32 = 0u32
-    pub req_action: u32 = 0u32
+    // In-flight requests
+    pub req_overview: Option<web.RequestId> = .None
+    pub req_digest: Option<web.RequestId> = .None
+    pub req_action: Option<web.RequestId> = .None
 }
 
-pub fn State.open(init_str: str) -> State {
+pub fn State.from_props(p: Props) -> State {
     State {
-        tab: tab_from_path(init_str)
+        tab: tab_from_path(p.path)
     }
 }
 

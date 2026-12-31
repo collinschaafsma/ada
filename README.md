@@ -1,6 +1,6 @@
 # Ada — Personal Local AI Assistant (Pure Blood)
 
-Ada is a native, local-first personal assistant written in **[Blood](https://blood-lang.org/)** (`v0.0.25`) — zero Python, zero Node, zero Playwright. It compiles to a single native ELF binary (`~/.local/bin/ada`) that:
+Ada is a native, local-first personal assistant written in **[Blood](https://blood-lang.org/)** (`v0.0.28`) — zero Python, zero Node, zero Playwright. It compiles to a single native ELF binary (`~/.local/bin/ada`) that:
 
 - Drives local Chromium directly over raw TCP + RFC 6455 WebSocket **Chrome DevTools Protocol (CDP)** to collect X.com timelines/lists into daily AI briefings
 - Pulls **AI Research & Engineering** developments outside X via a native multi-source fetcher (Hugging Face Daily Papers & Trending Models APIs, OpenAI/DeepMind/Google Research/Hugging Face/Anthropic blogs, Simon Willison/Raschka/Interconnects/Latent Space/Import AI/Lil'Log, HN AI stories >100 pts, and keyword-filtered arXiv)
@@ -91,7 +91,7 @@ Ada is a native, local-first personal assistant written in **[Blood](https://blo
 
 ## Build & Install
 
-Requires [Blood](https://blood-lang.org/) (`v0.0.25`) and Clang 16+:
+Requires [Blood](https://blood-lang.org/) (`v0.0.28`) and Clang 16+:
 
 ```bash
 blood check
