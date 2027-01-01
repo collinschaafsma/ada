@@ -667,7 +667,8 @@ priv fn fetch_x_with_cdp(
     profile_name: str,
     fetch_cfg: FetchConfig,
 ) -> FetchResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { AdaError } {
-    let _ = cdp.call("Network.enable", "{\"maxTotalBufferSize\":33554432,\"maxResourceBufferSize\":16777216}", 8_000)?
+    // Use generous CDP network buffers so large X timeline payloads are not evicted before read.
+    let _ = cdp.call("Network.enable", "{\"maxTotalBufferSize\":134217728,\"maxResourceBufferSize\":33554432}", 8_000)?
     let _ = cdp.call("Page.enable", "{}", 8_000)?
     let _ = cdp.call("Runtime.enable", "{}", 8_000)?
 
@@ -683,9 +684,13 @@ priv fn fetch_x_with_cdp(
         let url_json = std.json.encode(target.url)
         let _ = cdp.call("Page.navigate", "{\"url\":$url_json}", 15_000)?
 
-        // Wait for initial load & check login wall / redirects.
-        let evs0 = cdp.drain_events(3_200)?
-        process_cdp_events(evs0, mut pending_reqs, mut ready_reqs, target.name)
+        // Drain & collect in short slices so initial timeline GraphQL bodies are read before
+        // heavy page media/video requests can evict them from Chromium's inspector cache.
+        for _init_slice in 0..4 {
+            let evs0 = cdp.drain_events(800)?
+            process_cdp_events(evs0, mut pending_reqs, mut ready_reqs, target.name)
+            collect_ready_bodies(mut cdp, mut ready_reqs, mut seen, mut collected)
+        }
 
         let current_url = cdp.eval_string("location.href", 5_000) catch { _ => "" }
         if is_login_or_challenge_url(current_url) {
@@ -695,7 +700,7 @@ priv fn fetch_x_with_cdp(
             }
         }
 
-        // Wait up to ~12s for tweets or account switcher to appear.
+        // Wait up to ~12s for tweets or account switcher to appear, collecting GraphQL bodies eagerly.
         let feed_ready: bool = false
         for _attempt in 0..12 {
             let check = cdp.eval_string(
@@ -712,8 +717,9 @@ priv fn fetch_x_with_cdp(
                     message: "X is showing a sign-in wall on ${target.url}. Run `ada auto login $profile_name` to refresh your session."
                 }
             }
-            let evs = cdp.drain_events(1_000)?
+            let evs = cdp.drain_events(900)?
             process_cdp_events(evs, mut pending_reqs, mut ready_reqs, target.name)
+            collect_ready_bodies(mut cdp, mut ready_reqs, mut seen, mut collected)
         }
 
         if !feed_ready {
@@ -721,28 +727,39 @@ priv fn fetch_x_with_cdp(
             continue
         }
 
-        // Switch tab (e.g. "Following") if requested.
+        // Switch tab (e.g. "Following") only if not already selected.
         if !target.tab.is_empty() {
             let tab_json = std.json.encode(target.tab)
-            let click_js = "(() => { const want = $tab_json; for (const el of document.querySelectorAll('[role=\"tab\"]')) { if ((el.innerText || '').trim().includes(want)) { el.click(); return 'clicked'; } } return 'missing'; })()"
+            let click_js = "(() => { const want = $tab_json; for (const el of document.querySelectorAll('[role=\"tab\"]')) { if ((el.innerText || '').trim().includes(want)) { if (el.getAttribute('aria-selected') === 'true') return 'already'; el.click(); return 'clicked'; } } return 'missing'; })()"
             let clicked = cdp.eval_string(click_js, 5_000) catch { _ => "missing" }
-            if clicked != "clicked" {
+            if clicked == "missing" {
                 warnings.push("Could not find tab '${target.tab}' on ${target.url}")
+            } else if clicked == "clicked" {
+                // Only keep items from the requested tab if we had to switch away from another tab.
+                for _tab_slice in 0..3 {
+                    let evs_tab = cdp.drain_events(850)?
+                    process_cdp_events(evs_tab, mut pending_reqs, mut ready_reqs, target.name)
+                    collect_ready_bodies(mut cdp, mut ready_reqs, mut seen, mut collected)
+                }
             }
-            let evs_tab = cdp.drain_events(2_500)?
-            process_cdp_events(evs_tab, mut pending_reqs, mut ready_reqs, target.name)
         }
 
+        let evs_pre = cdp.drain_events(400)?
+        process_cdp_events(evs_pre, mut pending_reqs, mut ready_reqs, target.name)
         collect_ready_bodies(mut cdp, mut ready_reqs, mut seen, mut collected)
 
-        // Scroll gently to load recent posts.
+        // Scroll to the bottom of the virtualized timeline on each step so X reliably triggers
+        // the next GraphQL pagination cursor (fixed 2200px increments often miss page 2 on tall feeds).
+        let target_cap = if fetch_cfg.max_items > 0 { fetch_cfg.max_items * 2 } else { 240 }
         for _step in 0..target.max_scrolls {
-            let _ = try cdp.eval_string("window.scrollBy(0, 2200); 'ok'", 5_000)
-            let evs_sc = cdp.drain_events(1_400)?
-            process_cdp_events(evs_sc, mut pending_reqs, mut ready_reqs, target.name)
-            collect_ready_bodies(mut cdp, mut ready_reqs, mut seen, mut collected)
-            if fetch_cfg.max_items > 0 && collected.len() >= fetch_cfg.max_items * 2 {
+            if collected.len() >= target_cap {
                 break
+            }
+            let _ = try cdp.eval_string("window.scrollTo(0, document.documentElement.scrollHeight); 'ok'", 5_000)
+            for _sc_slice in 0..2 {
+                let evs_sc = cdp.drain_events(800)?
+                process_cdp_events(evs_sc, mut pending_reqs, mut ready_reqs, target.name)
+                collect_ready_bodies(mut cdp, mut ready_reqs, mut seen, mut collected)
             }
         }
 
